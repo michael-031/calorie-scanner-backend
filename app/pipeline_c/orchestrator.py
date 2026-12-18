@@ -19,6 +19,7 @@ from app.schemas import (
     NutritionEstimate,
     PipelineStage,
     TraceSpan,
+    TwinMesh,
 )
 from app.services.density import (
     calculate_macros_from_weight,
@@ -29,27 +30,55 @@ from app.services.gemini_vision import GeminiFoodPrediction, analyze_food_with_g
 from app.services.job_store import update_job_stage
 
 
-def _generate_dry_run_twin_points(volume_cm3: float) -> tuple[DimensionsCm, list[list[float]]]:
-    """Generate a realistic ellipsoid 3D preview point cloud for dry-run testing."""
-    # Sphere-equivalent radius scaled to an elongated food shape (1.4 : 1.0 : 0.72)
-    r = max((volume_cm3 * 3.0 / (4.0 * math.pi)) ** (1.0 / 3.0), 1.5)
-    rx, ry, rz = r * 1.35, r * 0.75, r * 0.95
+def _generate_dry_run_twin_points(
+    volume_cm3: float,
+) -> tuple[DimensionsCm, list[list[float]], TwinMesh]:
+    """Generate a solid, realistic dome/mound 3D mesh + point cloud for dry-run testing."""
+    r = max((volume_cm3 * 3.0 / (2.0 * math.pi)) ** (1.0 / 3.0), 1.8)
+    rx, ry, rz = r * 1.15, r * 0.72, r * 1.0
     dims = DimensionsCm(
         length_cm=round(rx * 2.0, 1),
         width_cm=round(rz * 2.0, 1),
-        height_cm=round(ry * 2.0, 1),
+        height_cm=round(ry, 1),
     )
-    pts: list[list[float]] = []
-    for i in range(12):
-        phi = math.pi * (i + 0.5) / 12.0
-        for j in range(18):
-            theta = 2.0 * math.pi * j / 18.0
+    rings = 12
+    segs = 22
+    ch = ry / 2.0
+    verts: list[list[float]] = [[0.0, round(ry - ch, 3), 0.0, 245, 238, 222]]
+    for i in range(1, rings + 1):
+        phi = (math.pi / 2.0) * (i / rings)
+        for j in range(segs):
+            theta = 2.0 * math.pi * j / segs
             x = rx * math.sin(phi) * math.cos(theta)
-            y = ry * math.cos(phi)
+            y = ry * math.cos(phi) - ch
             z = rz * math.sin(phi) * math.sin(theta)
-            t = (y + ry) / max(2.0 * ry, 0.1)
-            pts.append([round(x, 2), round(y, 2), round(z, 2), int(34 + 210 * t), int(197 + 45 * t), int(94 - 50 * t)])
-    return dims, pts
+            shade = 0.78 + 0.22 * math.cos(phi)
+            verts.append([
+                round(x, 3),
+                round(y, 3),
+                round(z, 3),
+                int(round(242 * shade)),
+                int(round(234 * shade)),
+                int(round(216 * shade)),
+            ])
+
+    faces: list[list[int]] = []
+    # Top cap fan around apex vertex 0
+    for j in range(segs):
+        jn = (j + 1) % segs
+        faces.append([0, 1 + jn, 1 + j])
+    # Quad strips between rings
+    for i in range(rings - 1):
+        base0 = 1 + i * segs
+        base1 = 1 + (i + 1) * segs
+        for j in range(segs):
+            jn = (j + 1) % segs
+            v00, v01 = base0 + j, base0 + jn
+            v10, v11 = base1 + j, base1 + jn
+            faces.append([v00, v01, v11])
+            faces.append([v00, v11, v10])
+
+    return dims, verts, TwinMesh(vertices=verts, faces=faces)
 
 
 def _run_module_subprocess(module: str, args: list[str]) -> None:
@@ -173,11 +202,12 @@ async def run_3dgs_pipeline_job(
         ref = get_food_reference(resolved_label)
         scale_calibrated = False
         preview_points: list[list[float]] = []
+        twin_mesh: Optional[TwinMesh] = None
         with trace_stage("segment_and_volume", job_id=job_id, trace_id=tid, spans_out=spans):
             if use_dry_run:
                 await asyncio.sleep(0.05)
                 volume_cm3 = round(ref.default_serving_g / ref.density_g_per_cm3, 1)
-                dimensions_cm, preview_points = _generate_dry_run_twin_points(volume_cm3)
+                dimensions_cm, preview_points, twin_mesh = _generate_dry_run_twin_points(volume_cm3)
                 note = (
                     "Dry-run mode active — simulated 3DGS digital twin using local reference density. "
                     "Set DRY_RUN_MODE=false on Colab Pro for live 3DGS."
@@ -200,6 +230,11 @@ async def run_3dgs_pipeline_job(
                 raw_dims = vol_data.get("dimensions_cm") or {"length_cm": 0.0, "width_cm": 0.0, "height_cm": 0.0}
                 dimensions_cm = DimensionsCm(**raw_dims)
                 preview_points = vol_data.get("preview_points") or []
+                raw_mesh = vol_data.get("mesh") or {"vertices": [], "faces": []}
+                twin_mesh = TwinMesh(
+                    vertices=raw_mesh.get("vertices") or [],
+                    faces=raw_mesh.get("faces") or [],
+                )
                 scale_file = colmap_dir / "scale.json"
                 scale_method = "unknown"
                 if scale_file.exists():
@@ -221,6 +256,14 @@ async def run_3dgs_pipeline_job(
                         [round(p[0] * lin_scale, 2), round(p[1] * lin_scale, 2), round(p[2] * lin_scale, 2), p[3], p[4], p[5]]
                         for p in preview_points
                     ]
+                    if twin_mesh is not None:
+                        twin_mesh = TwinMesh(
+                            vertices=[
+                                [round(v[0] * lin_scale, 3), round(v[1] * lin_scale, 3), round(v[2] * lin_scale, 3), v[3], v[4], v[5]]
+                                for v in twin_mesh.vertices
+                            ],
+                            faces=twin_mesh.faces,
+                        )
                     note = (
                         f"Identified '{resolved_label}' via Gemini Vision and AI-scaled 3DGS digital twin "
                         f"(no ArUco card detected)."
@@ -265,6 +308,7 @@ async def run_3dgs_pipeline_job(
             scale_calibrated=scale_calibrated,
             point_count=len(preview_points),
             points=preview_points,
+            mesh=twin_mesh,
         )
         estimate = NutritionEstimate(
             food_label=display_label,

@@ -78,6 +78,13 @@ def test_stage4_recovers_rectangular_block_volume_with_table_and_outliers(tmp_pa
     assert result["dimensions_cm"]["width_cm"] == 6.0
     assert result["dimensions_cm"]["height_cm"] == 4.0
     assert len(result["preview_points"]) > 50
+    # Solid true-color surface mesh verification (preserves red-dominant RGB [0.8, 0.2, 0.2])
+    mesh = result["mesh"]
+    assert len(mesh["vertices"]) > 50
+    assert len(mesh["faces"]) > 80
+    assert max(v[3] for v in mesh["vertices"]) >= 190  # true red channel preserved
+    n_verts = len(mesh["vertices"])
+    assert all(0 <= i < n_verts for tri in mesh["faces"] for i in tri)
 
 
 def test_stage4_recovers_hemisphere_apple_volume(tmp_path: Path):

@@ -227,15 +227,203 @@ def compute_surface_column_volume_cm3(
     return round(sum(cell_max_height.values()) * cell_area, 2)
 
 
+def build_food_surface_mesh(
+    projected: list[tuple[float, float, float]],
+    colors: list[tuple[int, int, int]],
+    *,
+    cu: float,
+    cv: float,
+    ch: float,
+    height_cm: float,
+) -> dict[str, list]:
+    """Build a watertight, true-color 3D food surface mesh resting on the plate plane."""
+    if len(projected) < 4:
+        return {"vertices": [], "faces": []}
+
+    us = [p[0] for p in projected]
+    vs = [p[1] for p in projected]
+    min_u, max_u = min(us), max(us)
+    min_v, max_v = min(vs), max(vs)
+    span_u = max(max_u - min_u, 0.5)
+    span_v = max(max_v - min_v, 0.5)
+
+    cell = max(span_u, span_v) / 24.0
+    inner_u = max(8, min(28, int(math.ceil(span_u / cell))))
+    inner_v = max(8, min(28, int(math.ceil(span_v / cell))))
+    # +3 gives a 1-cell zero-height apron around all sides so the food closes onto the plate
+    nu = inner_u + 3
+    nv = inner_v + 3
+    u0 = min_u - cell
+    v0 = min_v - cell
+
+    buckets_h: list[list[list[float]]] = [[[] for _ in range(nv)] for _ in range(nu)]
+    buckets_rgb: list[list[list[tuple[int, int, int]]]] = [[[] for _ in range(nv)] for _ in range(nu)]
+
+    for (u, v, h), rgb in zip(projected, colors):
+        iu = max(1, min(nu - 2, int(round((u - u0) / cell))))
+        iv = max(1, min(nv - 2, int(round((v - v0) / cell))))
+        buckets_h[iu][iv].append(h)
+        buckets_rgb[iu][iv].append(rgb)
+
+    occ = [[False] * nv for _ in range(nu)]
+    grid_h = [[0.0] * nv for _ in range(nu)]
+    grid_rgb: list[list[tuple[float, float, float]]] = [[(220.0, 210.0, 190.0)] * nv for _ in range(nu)]
+
+    # Global mean RGB fallback
+    mean_r = sum(c[0] for c in colors) / len(colors)
+    mean_g = sum(c[1] for c in colors) / len(colors)
+    mean_b = sum(c[2] for c in colors) / len(colors)
+
+    for iu in range(1, nu - 1):
+        for iv in range(1, nv - 1):
+            hs = buckets_h[iu][iv]
+            if hs:
+                hs_sorted = sorted(hs)
+                p85 = hs_sorted[min(len(hs_sorted) - 1, int(0.85 * len(hs_sorted)))]
+                occ[iu][iv] = True
+                grid_h[iu][iv] = p85
+                rgbs = buckets_rgb[iu][iv]
+                n_c = len(rgbs)
+                grid_rgb[iu][iv] = (
+                    sum(c[0] for c in rgbs) / n_c,
+                    sum(c[1] for c in rgbs) / n_c,
+                    sum(c[2] for c in rgbs) / n_c,
+                )
+
+    # Morphological closing (2 passes) to fill sparse interior gaps inside the food footprint
+    for _ in range(2):
+        new_occ = [row[:] for row in occ]
+        for iu in range(1, nu - 1):
+            for iv in range(1, nv - 1):
+                if occ[iu][iv]:
+                    continue
+                nbrs = [
+                    (iu + du, iv + dv)
+                    for du in (-1, 0, 1)
+                    for dv in (-1, 0, 1)
+                    if (du != 0 or dv != 0) and occ[iu + du][iv + dv]
+                ]
+                horiz = occ[iu - 1][iv] and occ[iu + 1][iv]
+                vert = occ[iu][iv - 1] and occ[iu][iv + 1]
+                if len(nbrs) >= 4 or horiz or vert:
+                    new_occ[iu][iv] = True
+                    grid_h[iu][iv] = sum(grid_h[x][y] for x, y in nbrs) / len(nbrs)
+                    grid_rgb[iu][iv] = (
+                        sum(grid_rgb[x][y][0] for x, y in nbrs) / len(nbrs),
+                        sum(grid_rgb[x][y][1] for x, y in nbrs) / len(nbrs),
+                        sum(grid_rgb[x][y][2] for x, y in nbrs) / len(nbrs),
+                    )
+        occ = new_occ
+
+    # Smooth height & RGB for natural organic food form while keeping exact silhouette boundary at h=0
+    for _ in range(2):
+        next_h = [[0.0] * nv for _ in range(nu)]
+        next_rgb = [row[:] for row in grid_rgb]
+        for iu in range(1, nu - 1):
+            for iv in range(1, nv - 1):
+                if not occ[iu][iv]:
+                    continue
+                h_sum = 0.0
+                h_cnt = 0
+                r_sum, g_sum, b_sum, c_cnt = 0.0, 0.0, 0.0, 0
+                for du in (-1, 0, 1):
+                    for dv in (-1, 0, 1):
+                        ni, nj = iu + du, iv + dv
+                        w = 4 if (du == 0 and dv == 0) else 1
+                        h_sum += grid_h[ni][nj] * w
+                        h_cnt += w
+                        if occ[ni][nj]:
+                            r_sum += grid_rgb[ni][nj][0] * w
+                            g_sum += grid_rgb[ni][nj][1] * w
+                            b_sum += grid_rgb[ni][nj][2] * w
+                            c_cnt += w
+                next_h[iu][iv] = h_sum / h_cnt
+                if c_cnt > 0:
+                    next_rgb[iu][iv] = (r_sum / c_cnt, g_sum / c_cnt, b_sum / c_cnt)
+        grid_h = next_h
+        grid_rgb = next_rgb
+
+    # Preserve peak measured height after smoothing
+    peak = max((grid_h[iu][iv] for iu in range(nu) for iv in range(nv)), default=0.0)
+    if peak > 1e-4 and height_cm > 0:
+        h_scale = height_cm / peak
+        for iu in range(nu):
+            for iv in range(nv):
+                grid_h[iu][iv] *= h_scale
+
+    # Colorize boundary apron vertices (h=0) with slightly shaded neighbor food RGB (ambient occlusion)
+    for iu in range(nu):
+        for iv in range(nv):
+            if occ[iu][iv]:
+                continue
+            nbrs = [
+                grid_rgb[iu + du][iv + dv]
+                for du in (-1, 0, 1)
+                for dv in (-1, 0, 1)
+                if 0 <= iu + du < nu and 0 <= iv + dv < nv and occ[iu + du][iv + dv]
+            ]
+            if nbrs:
+                r_avg = sum(c[0] for c in nbrs) / len(nbrs)
+                g_avg = sum(c[1] for c in nbrs) / len(nbrs)
+                b_avg = sum(c[2] for c in nbrs) / len(nbrs)
+                grid_rgb[iu][iv] = (r_avg * 0.76, g_avg * 0.76, b_avg * 0.76)
+            else:
+                grid_rgb[iu][iv] = (mean_r * 0.76, mean_g * 0.76, mean_b * 0.76)
+
+    vert_index: dict[tuple[int, int], int] = {}
+    vertices: list[list[float]] = []
+    faces: list[list[int]] = []
+
+    def get_vid(iu: int, iv: int) -> int:
+        key = (iu, iv)
+        if key in vert_index:
+            return vert_index[key]
+        x = round((u0 + iu * cell) - cu, 3)
+        y = round(grid_h[iu][iv] - ch, 3)
+        z = round((v0 + iv * cell) - cv, 3)
+        rc, gc, bc = grid_rgb[iu][iv]
+        vid = len(vertices)
+        vertices.append([
+            x,
+            y,
+            z,
+            int(max(0, min(255, round(rc)))),
+            int(max(0, min(255, round(gc)))),
+            int(max(0, min(255, round(bc)))),
+        ])
+        vert_index[key] = vid
+        return vid
+
+    for iu in range(nu - 1):
+        for iv in range(nv - 1):
+            if not (occ[iu][iv] or occ[iu + 1][iv] or occ[iu][iv + 1] or occ[iu + 1][iv + 1]):
+                continue
+            v00 = get_vid(iu, iv)
+            v10 = get_vid(iu + 1, iv)
+            v01 = get_vid(iu, iv + 1)
+            v11 = get_vid(iu + 1, iv + 1)
+            faces.append([v00, v01, v11])
+            faces.append([v00, v11, v10])
+
+    return {"vertices": vertices, "faces": faces}
+
+
 def compute_dimensions_and_preview(
     food_points: list[Point3D],
     plane: tuple[float, float, float, float],
     *,
+    food_colors: Optional[list[tuple[int, int, int]]] = None,
     max_preview_points: int = 320,
-) -> tuple[dict[str, float], list[list[float]]]:
-    """Compute plate-aligned (length_cm, width_cm, height_cm) and a centered 3D point cloud preview."""
+) -> tuple[dict[str, float], list[list[float]], dict[str, list]]:
+    """Compute plate-aligned (length_cm, width_cm, height_cm), true-color points, and solid 3D mesh."""
     if not food_points:
-        return {"length_cm": 0.0, "width_cm": 0.0, "height_cm": 0.0}, []
+        return {"length_cm": 0.0, "width_cm": 0.0, "height_cm": 0.0}, [], {"vertices": [], "faces": []}
+
+    colors = (
+        food_colors
+        if (food_colors is not None and len(food_colors) == len(food_points))
+        else [(232, 222, 200)] * len(food_points)
+    )
 
     nx, ny, nz, d = plane
     ref = (1.0, 0.0, 0.0) if abs(nx) < 0.9 else (0.0, 1.0, 0.0)
@@ -267,27 +455,30 @@ def compute_dimensions_and_preview(
     width_cm = round(min(span_u, span_v), 1)
     height_cm = round(height_cm, 1)
 
-    # Center horizontally around (0, 0) and place bottom on y = 0 for mobile 3D viewer
     cu = (max(us) + min(us)) / 2.0
     cv = (max(vs) + min(vs)) / 2.0
     ch = height_cm / 2.0
 
     step = max(1, len(projected) // max_preview_points)
     preview_pts: list[list[float]] = []
-    for u, v, h in projected[::step][:max_preview_points]:
-        # Height-tinted color (warm green -> bright yellow at peak) so 3D depth reads clearly
-        t = min(1.0, h / max(height_cm, 0.1))
-        r = int(round(34 + 210 * t))
-        g = int(round(197 + 45 * t))
-        b = int(round(94 - 50 * t))
-        preview_pts.append([round(u - cu, 2), round(h - ch, 2), round(v - cv, 2), r, g, b])
+    for (u, v, h), (r, g, b) in zip(projected[::step][:max_preview_points], colors[::step][:max_preview_points]):
+        preview_pts.append([round(u - cu, 2), round(h - ch, 2), round(v - cv, 2), int(r), int(g), int(b)])
+
+    mesh = build_food_surface_mesh(
+        projected,
+        colors,
+        cu=cu,
+        cv=cv,
+        ch=ch,
+        height_cm=height_cm,
+    )
 
     dims = {
         "length_cm": length_cm,
         "width_cm": width_cm,
         "height_cm": height_cm,
     }
-    return dims, preview_pts
+    return dims, preview_pts, mesh
 
 
 def estimate_volume_cm3(
@@ -301,14 +492,16 @@ def estimate_volume_cm3(
     scale_meta = json.loads(scale_json.read_text(encoding="utf-8"))
     cm_per_unit = float(scale_meta.get("cm_per_colmap_unit", 10.0))
 
-    raw_points = read_ascii_ply_points(ply_path)
+    raw_points, raw_colors = read_ascii_ply_points_with_rgb(ply_path)
     if len(raw_points) < 20:
         raise RuntimeError(f"Point cloud too sparse for volume estimation ({len(raw_points)} pts).")
 
-    # Scale into real-world centimeters
+    # Scale into real-world centimeters while keeping true RGB colors mapped
     scaled_pts: list[Point3D] = [
         (x * cm_per_unit, y * cm_per_unit, z * cm_per_unit) for x, y, z in raw_points
     ]
+    color_by_pt: dict[Point3D, tuple[int, int, int]] = dict(zip(scaled_pts, raw_colors))
+    food_colors: list[tuple[int, int, int]] = []
 
     # Prefer Open3D for large point clouds when available; fall back to pure-Python RANSAC+DBSCAN
     method = "ransac_dbscan_column_voxel"
@@ -320,6 +513,7 @@ def estimate_volume_cm3(
 
         pcd = o3d.geometry.PointCloud()
         pcd.points = o3d.utility.Vector3dVector(np.asarray(scaled_pts, dtype=np.float64))
+        pcd.colors = o3d.utility.Vector3dVector(np.asarray(raw_colors, dtype=np.float64) / 255.0)
         pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
 
         plane_model, inliers = pcd.segment_plane(
@@ -332,22 +526,31 @@ def estimate_volume_cm3(
         # Orient plane normal toward food points
         a, b, c, d_val = [float(v) for v in plane_model]
         pts_np = np.asarray(food_pcd.points)
+        cols_np = np.asarray(food_pcd.colors)
         signed = pts_np[:, 0] * a + pts_np[:, 1] * b + pts_np[:, 2] * c + d_val
         if np.mean(signed) < 0:
             a, b, c, d_val = -a, -b, -c, -d_val
             signed = -signed
-        pts_np = pts_np[signed > 0]
-        if len(pts_np) >= 10:
+        above_mask = signed > 0
+        if int(np.sum(above_mask)) >= 10:
+            pts_np = pts_np[above_mask]
+            cols_np = cols_np[above_mask]
             food_pcd.points = o3d.utility.Vector3dVector(pts_np)
+            food_pcd.colors = o3d.utility.Vector3dVector(cols_np)
 
         # DBSCAN clustering to keep dominant food cluster
         labels = np.array(food_pcd.cluster_dbscan(eps=1.2, min_points=12, print_progress=False))
         valid_labels = labels[labels >= 0]
+        all_pts = np.asarray(food_pcd.points)
+        all_cols = np.clip(np.round(np.asarray(food_pcd.colors) * 255.0), 0, 255).astype(int)
         if len(valid_labels) > 0:
             best_lbl = int(np.bincount(valid_labels).argmax())
-            food_pts = [tuple(p) for p in np.asarray(food_pcd.points)[labels == best_lbl].tolist()]
+            sel = labels == best_lbl
+            food_pts = [tuple(p) for p in all_pts[sel].tolist()]
+            food_colors = [(int(c[0]), int(c[1]), int(c[2])) for c in all_cols[sel].tolist()]
         else:
-            food_pts = [tuple(p) for p in np.asarray(food_pcd.points).tolist()]
+            food_pts = [tuple(p) for p in all_pts.tolist()]
+            food_colors = [(int(c[0]), int(c[1]), int(c[2])) for c in all_cols.tolist()]
 
         plane = (a, b, c, d_val)
         volume_cm3 = compute_surface_column_volume_cm3(
@@ -360,11 +563,14 @@ def estimate_volume_cm3(
     except ImportError:
         above_plane, plane = remove_dominant_plane_ransac(scaled_pts, distance_threshold_cm=0.4)
         food_pts = cluster_points_dbscan(above_plane, eps_cm=1.2, min_points=8)
+        food_colors = [color_by_pt.get(p, (232, 222, 200)) for p in food_pts]
         volume_cm3 = compute_surface_column_volume_cm3(
             food_pts, plane, voxel_size_cm=voxel_size_cm
         )
 
-    dimensions_cm, preview_points = compute_dimensions_and_preview(food_pts, plane)
+    dimensions_cm, preview_points, mesh = compute_dimensions_and_preview(
+        food_pts, plane, food_colors=food_colors
+    )
     payload = {
         "volume_cm3": round(volume_cm3, 2),
         "dimensions_cm": dimensions_cm,
@@ -374,6 +580,7 @@ def estimate_volume_cm3(
         "total_point_count": int(len(raw_points)),
         "cm_per_unit": cm_per_unit,
         "preview_points": preview_points,
+        "mesh": mesh,
     }
     out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return payload

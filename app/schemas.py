@@ -40,14 +40,23 @@ class DimensionsCm(BaseModel):
     height_cm: float
 
 
+class TwinMesh(BaseModel):
+    # Each vertex: [x, y, z, r, g, b] in centered cm, RGB 0..255
+    vertices: list[list[float]] = Field(default_factory=list)
+    # Each face: [i0, i1, i2] triangle vertex indices
+    faces: list[list[int]] = Field(default_factory=list)
+
+
 class DigitalTwinPreview(BaseModel):
     dimensions_cm: DimensionsCm
     volume_cm3: float
     estimated_weight_g: float
     scale_calibrated: bool = False
     point_count: int
-    # Normalized / centered [x, y, z, r, g, b] in cm for interactive mobile 3D preview
+    # Normalized / centered [x, y, z, r, g, b] in cm for point fallback
     points: list[list[float]] = Field(default_factory=list)
+    # Watertight true-color 3D surface mesh for solid Digital Twin rendering
+    mesh: Optional[TwinMesh] = None
 
 
 class NutritionEstimate(BaseModel):
