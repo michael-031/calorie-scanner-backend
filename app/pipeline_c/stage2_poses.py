@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import statistics
 import subprocess
@@ -209,6 +210,14 @@ def run_colmap_sparse(
     sparse_dir = work_dir / "sparse"
     sparse_dir.mkdir(parents=True, exist_ok=True)
 
+    # Headless Linux (Google Colab / Docker / Modal) has no X11 display for COLMAP Qt/OpenGL.
+    # For 30 frames @ 720p, CPU SIFT takes ~3-5s and never aborts on missing DISPLAY.
+    is_headless_linux = os.name != "nt" and not os.environ.get("DISPLAY")
+    use_gpu = "0" if is_headless_linux else "1"
+    colmap_env = os.environ.copy()
+    if is_headless_linux:
+        colmap_env.setdefault("QT_QPA_PLATFORM", "offscreen")
+
     subprocess.run(
         [
             colmap,
@@ -222,9 +231,10 @@ def run_colmap_sparse(
             "--SiftExtraction.max_num_features",
             str(max_features),
             "--SiftExtraction.use_gpu",
-            "1",
+            use_gpu,
         ],
         check=True,
+        env=colmap_env,
     )
 
     subprocess.run(
@@ -238,9 +248,10 @@ def run_colmap_sparse(
             "--SequentialMatching.loop_detection",
             "0",
             "--SiftMatching.use_gpu",
-            "1",
+            use_gpu,
         ],
         check=True,
+        env=colmap_env,
     )
 
     subprocess.run(
@@ -255,6 +266,7 @@ def run_colmap_sparse(
             str(sparse_dir),
         ],
         check=True,
+        env=colmap_env,
     )
 
     model_dir = sparse_dir / "0"
@@ -275,6 +287,7 @@ def run_colmap_sparse(
             "TXT",
         ],
         check=True,
+        env=colmap_env,
     )
 
     cameras = parse_cameras_txt(txt_dir / "cameras.txt")
