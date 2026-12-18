@@ -112,7 +112,7 @@ async def analyze_food_with_gemini(
     timeout_s: float = 20.0,
 ) -> GeminiFoodPrediction:
     """Send a single meal photo to Gemini Vision and return structured food + macro estimates."""
-    key = (api_key if api_key is not None else settings.gemini_api_key).strip()
+    key = (api_key or "").strip() or settings.gemini_api_key.strip()
     if not key:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
 
@@ -135,7 +135,7 @@ async def analyze_food_with_gemini(
             }
         ],
         "generationConfig": {
-            "temperature": 0.2,
+            "temperature": 0.0,
             "responseMimeType": "application/json",
         },
     }

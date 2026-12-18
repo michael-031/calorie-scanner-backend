@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 
 from app.config import settings
 from app.observability.tracing import trace_stage
@@ -26,6 +26,7 @@ async def scan_nutrition_label(
     raw_ocr_text: Optional[str] = Form(default=None),
     product_name: Optional[str] = Form(default=None),
     servings_consumed: float = Form(default=1.0),
+    x_gemini_key: Optional[str] = Header(default=None, alias="X-Gemini-Key"),
 ) -> LabelScanResponse:
     """Parse a Nutrition Facts label from on-device OCR text or a label photo (Gemini Vision)."""
     if image is None and not (raw_ocr_text and raw_ocr_text.strip()):
@@ -87,7 +88,12 @@ async def scan_nutrition_label(
     # 3. Live Gemini Vision OCR + structured parsing
     try:
         with trace_stage("label_gemini_ocr"):
-            detected_name, parsed = await analyze_nutrition_label_with_gemini(image_path)
+            if x_gemini_key and x_gemini_key.strip():
+                detected_name, parsed = await analyze_nutrition_label_with_gemini(
+                    image_path, api_key=x_gemini_key
+                )
+            else:
+                detected_name, parsed = await analyze_nutrition_label_with_gemini(image_path)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Label OCR failed: {exc}") from exc
 

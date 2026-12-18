@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, Form, Header, HTTPException, Query, UploadFile
 
 from app.config import settings
 from app.observability.tracing import get_trace_id, trace_stage
@@ -71,6 +71,7 @@ async def scan_fast_photo(
     image: UploadFile = File(...),
     food_hint: Optional[str] = Form(default=None),
     weight_override_g: Optional[float] = Form(default=None),
+    x_gemini_key: Optional[str] = Header(default=None, alias="X-Gemini-Key"),
 ) -> ScanJob:
     """Fast Mode: Single photo -> food detection + standard serving / weight override calories."""
     job_id = uuid.uuid4().hex[:12]
@@ -91,6 +92,7 @@ async def scan_fast_photo(
             food_hint=food_hint,
             weight_override_g=weight_override_g,
             dry_run=settings.dry_run_mode,
+            gemini_api_key=x_gemini_key,
             job_id=job_id,
             trace_id=trace_id,
             spans_out=spans,
@@ -112,6 +114,7 @@ async def scan_3dgs_video(
     video: UploadFile = File(...),
     food_label: Optional[str] = Form(default=None),
     reference_cm: float = Form(default=5.0),
+    x_gemini_key: Optional[str] = Header(default=None, alias="X-Gemini-Key"),
 ) -> ScanJob:
     """High-Accuracy Mode: 3-5s orbit video -> async subprocess-isolated 3DGS volume pipeline."""
     job_id = uuid.uuid4().hex[:12]
@@ -131,6 +134,7 @@ async def scan_3dgs_video(
         food_label=food_label,
         reference_cm=reference_cm,
         trace_id=trace_id,
+        gemini_api_key=x_gemini_key,
     )
     return job
 

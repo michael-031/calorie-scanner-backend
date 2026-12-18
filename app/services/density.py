@@ -38,13 +38,43 @@ FOOD_DATABASE: dict[str, FoodReference] = {
 }
 
 
+def _is_known_whole_food(food_label: str) -> bool:
+    """Return True if food_label matches a specific curated entry (excluding generic mixed meal)."""
+    ref = get_food_reference(food_label)
+    return ref.label != FOOD_DATABASE["mixed meal"].label
+
+
+FOOD_SYNONYMS: dict[str, str] = {
+    "white rice": "cooked rice",
+    "steamed rice": "cooked rice",
+    "steamed white rice": "cooked rice",
+    "plain rice": "cooked rice",
+    "jasmine rice": "cooked rice",
+    "basmati rice": "cooked rice",
+    "rice": "cooked rice",
+}
+
+
 def get_food_reference(food_label: str) -> FoodReference:
     key = food_label.strip().lower()
+    if not key:
+        return FOOD_DATABASE["mixed meal"]
     if key in FOOD_DATABASE:
         return FOOD_DATABASE[key]
-    for db_key, ref in FOOD_DATABASE.items():
-        if db_key in key or key in db_key:
+    if key in FOOD_SYNONYMS:
+        return FOOD_DATABASE[FOOD_SYNONYMS[key]]
+    for ref in FOOD_DATABASE.values():
+        if ref.label.lower() == key:
             return ref
+    key_tokens = set(key.replace(",", " ").replace("-", " ").split())
+    for db_key, ref in FOOD_DATABASE.items():
+        if db_key == "mixed meal":
+            continue
+        db_tokens = set(db_key.split())
+        if db_key in key or key in db_key or (db_tokens and db_tokens.issubset(key_tokens)):
+            return ref
+    if "rice" in key_tokens and "fried" not in key_tokens:
+        return FOOD_DATABASE["cooked rice"]
     return FOOD_DATABASE["mixed meal"]
 
 
@@ -81,12 +111,12 @@ EXCLUDED_USDA_TERMS = ("dehydrated", "powder", "dried", "chips", "candied", "fre
 
 async def fetch_usda_per_100g(food_label: str) -> Optional[dict[str, float]]:
     """Best-effort async lookup against USDA FoodData Central (avoids dehydrated/powder mismatches)."""
-    # For curated whole foods already in our verified USDA table, use exact local values
+    # For curated whole foods & fallback meal in our verified USDA table, use exact local values
     key = food_label.strip().lower()
-    if key in FOOD_DATABASE and key != "mixed meal":
+    if key in FOOD_DATABASE:
         return None
     for ref in FOOD_DATABASE.values():
-        if ref.label.lower() == key and ref.label != "Plated Mixed Meal":
+        if ref.label.lower() == key:
             return None
 
     if not settings.usda_api_key:

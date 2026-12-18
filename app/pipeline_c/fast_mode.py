@@ -78,6 +78,7 @@ async def run_fast_mode(
     weight_override_g: Optional[float] = None,
     dry_run: bool = False,
     *,
+    gemini_api_key: Optional[str] = None,
     job_id: Optional[str] = None,
     trace_id: Optional[str] = None,
     spans_out: Optional[list[TraceSpan]] = None,
@@ -101,7 +102,8 @@ async def run_fast_mode(
     fallback_reasons: list[str] = []
 
     # 1. Try Gemini Vision (primary)
-    if provider in ("auto", "gemini") and settings.gemini_api_key.strip():
+    effective_key = settings.gemini_api_key.strip() or (gemini_api_key or "").strip()
+    if provider in ("auto", "gemini") and effective_key:
         try:
             with trace_stage(
                 "gemini_vision_inference",
@@ -109,7 +111,7 @@ async def run_fast_mode(
                 trace_id=trace_id,
                 spans_out=spans_out,
             ):
-                pred = await analyze_food_with_gemini(image_path, food_hint=food_hint)
+                pred = await analyze_food_with_gemini(image_path, food_hint=food_hint, api_key=effective_key)
             return _estimate_from_gemini(pred, weight_override_g)
         except Exception as exc:
             fallback_reasons.append(f"Gemini Vision unavailable ({exc})")

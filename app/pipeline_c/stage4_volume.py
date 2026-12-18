@@ -186,22 +186,100 @@ def cluster_points_dbscan(
     return [points[i] for i, lbl in enumerate(labels) if lbl == best_cluster]
 
 
+def _fill_interior_4way_gaps(
+    occ: list[list[bool]],
+    grid_h: list[list[float]],
+    grid_rgb: Optional[list[list[tuple[float, float, float]]]] = None,
+    *,
+    max_span: int = 16,
+) -> None:
+    """Fill hollow interior gaps (e.g. textureless white rice center) enclosed across >=3 of 4 axes.
+
+    Checks the 4 opposing compass axes (E-W, N-S, NE-SW, NW-SE). Requiring >=3 of 4 opposing pairs
+    to hit occupied food cells within `max_span` fills smooth white-rice cavities even when one edge
+    is sparse, while never filling outside convex shapes or inside concave bays (e.g. curved banana).
+    """
+    nu = len(occ)
+    nv = len(occ[0]) if nu else 0
+    diag_span = max(2, int(round(max_span / 1.4142)))
+    axis_specs = (
+        (1, 0, max_span, 1.0),
+        (0, 1, max_span, 1.0),
+        (1, 1, diag_span, 1.4142),
+        (1, -1, diag_span, 1.4142),
+    )
+
+    for _pass in range(2):
+        to_fill: list[tuple[int, int, float, Optional[tuple[float, float, float]]]] = []
+        for iu in range(1, nu - 1):
+            for iv in range(1, nv - 1):
+                if occ[iu][iv]:
+                    continue
+
+                anchors: list[tuple[float, int, int]] = []
+                matched_axes = 0
+                for du, dv, span_lim, step_len in axis_specs:
+                    pos_hit: Optional[tuple[float, int, int]] = None
+                    for step in range(1, span_lim + 1):
+                        nx_i, ny_i = iu + step * du, iv + step * dv
+                        if not (0 <= nx_i < nu and 0 <= ny_i < nv):
+                            break
+                        if occ[nx_i][ny_i]:
+                            pos_hit = (step * step_len, nx_i, ny_i)
+                            break
+                    if pos_hit is None:
+                        continue
+
+                    neg_hit: Optional[tuple[float, int, int]] = None
+                    for step in range(1, span_lim + 1):
+                        nx_i, ny_i = iu - step * du, iv - step * dv
+                        if not (0 <= nx_i < nu and 0 <= ny_i < nv):
+                            break
+                        if occ[nx_i][ny_i]:
+                            neg_hit = (step * step_len, nx_i, ny_i)
+                            break
+                    if neg_hit is None:
+                        continue
+
+                    matched_axes += 1
+                    anchors.append(pos_hit)
+                    anchors.append(neg_hit)
+
+                if matched_axes < 3:
+                    continue
+
+                w_sum = sum(1.0 / dist for dist, _, _ in anchors)
+                h_interp = sum((1.0 / dist) * grid_h[ax][ay] for dist, ax, ay in anchors) / w_sum
+
+                rgb_interp: Optional[tuple[float, float, float]] = None
+                if grid_rgb is not None:
+                    rgb_interp = (
+                        sum((1.0 / dist) * grid_rgb[ax][ay][0] for dist, ax, ay in anchors) / w_sum,
+                        sum((1.0 / dist) * grid_rgb[ax][ay][1] for dist, ax, ay in anchors) / w_sum,
+                        sum((1.0 / dist) * grid_rgb[ax][ay][2] for dist, ax, ay in anchors) / w_sum,
+                    )
+                to_fill.append((iu, iv, h_interp, rgb_interp))
+
+        if not to_fill:
+            break
+        for iu, iv, h_val, rgb_val in to_fill:
+            occ[iu][iv] = True
+            grid_h[iu][iv] = h_val
+            if grid_rgb is not None and rgb_val is not None:
+                grid_rgb[iu][iv] = rgb_val
+
+
 def compute_surface_column_volume_cm3(
     food_points: list[Point3D],
     plane: tuple[float, float, float, float],
     *,
     voxel_size_cm: float = 0.4,
 ) -> float:
-    """Integrate solid volume (cm^3) between the food surface and the supporting plate plane.
-
-    Projects each food point onto an orthonormal basis (u, v) on the plate plane and integrates
-    the maximum height h(u, v) above the plane for each occupied (voxel_size_cm x voxel_size_cm) cell.
-    """
+    """Integrate solid volume (cm^3) between the gap-filled food surface and supporting plate plane."""
     if len(food_points) < 4:
         return 0.0
 
     nx, ny, nz, d = plane
-    # Build orthonormal basis (u, v) perpendicular to plane normal n
     ref = (1.0, 0.0, 0.0) if abs(nx) < 0.9 else (0.0, 1.0, 0.0)
     ux = ny * ref[2] - nz * ref[1]
     uy = nz * ref[0] - nx * ref[2]
@@ -225,8 +303,33 @@ def compute_surface_column_volume_cm3(
         if h > prev:
             cell_max_height[key] = h
 
+    if not cell_max_height:
+        return 0.0
+
+    ks_u = [k[0] for k in cell_max_height]
+    ks_v = [k[1] for k in cell_max_height]
+    min_ku, max_ku = min(ks_u), max(ks_u)
+    min_kv, max_kv = min(ks_v), max(ks_v)
+    nu = (max_ku - min_ku) + 3
+    nv = (max_kv - min_kv) + 3
+
+    if nu <= 140 and nv <= 140:
+        occ = [[False] * nv for _ in range(nu)]
+        grid_h = [[0.0] * nv for _ in range(nu)]
+        for (ku, kv), h_val in cell_max_height.items():
+            iu = (ku - min_ku) + 1
+            iv = (kv - min_kv) + 1
+            occ[iu][iv] = True
+            grid_h[iu][iv] = h_val
+
+        max_span_cells = max(8, int(round(12.0 / max(voxel_size_cm, 0.1))))
+        _fill_interior_4way_gaps(occ, grid_h, max_span=max_span_cells)
+        total_h = sum(grid_h[iu][iv] for iu in range(nu) for iv in range(nv) if occ[iu][iv])
+    else:
+        total_h = sum(cell_max_height.values())
+
     cell_area = voxel_size_cm * voxel_size_cm
-    return round(sum(cell_max_height.values()) * cell_area, 2)
+    return round(total_h * cell_area, 2)
 
 
 def build_food_surface_mesh(
@@ -292,7 +395,8 @@ def build_food_surface_mesh(
                     sum(c[2] for c in rgbs) / n_c,
                 )
 
-    # Morphological closing (2 passes) to fill sparse interior gaps inside the food footprint
+    # Fill hollow interior cavities (e.g. smooth white rice center) + 2-pass morphological closing
+    _fill_interior_4way_gaps(occ, grid_h, grid_rgb, max_span=18)
     for _ in range(2):
         new_occ = [row[:] for row in occ]
         for iu in range(1, nu - 1):
@@ -575,30 +679,45 @@ def estimate_volume_cm3(
         import open3d as o3d
         import trimesh
 
+        np.random.seed(42)
+        if hasattr(o3d.utility, "random") and hasattr(o3d.utility.random, "seed"):
+            o3d.utility.random.seed(42)
+
         pcd = o3d.geometry.PointCloud()
         pcd.points = o3d.utility.Vector3dVector(np.asarray(scaled_pts, dtype=np.float64))
         pcd.colors = o3d.utility.Vector3dVector(np.asarray(raw_colors, dtype=np.float64) / 255.0)
         pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
 
-        plane_model, inliers = pcd.segment_plane(
-            distance_threshold=0.4, ransac_n=3, num_iterations=1000
-        )
-        food_pcd = pcd.select_by_index(inliers, invert=True)
-        if len(food_pcd.points) < 10:
-            food_pcd = pcd
+        # Fit supporting plate/table plane on central foreground 80% points so distant background
+        # bowls/dishes in frame corners cannot tilt the RANSAC plane through the food mound
+        clean_pts = np.asarray(pcd.points)
+        clean_cols = np.asarray(pcd.colors)
+        med_center = np.median(clean_pts, axis=0)
+        dists = np.linalg.norm(clean_pts - med_center, axis=1)
+        r80 = float(np.percentile(dists, 80))
+        central_idx = np.nonzero(dists <= max(r80, 5.0))[0].tolist()
+        plane_fit_pcd = pcd.select_by_index(central_idx) if len(central_idx) >= 20 else pcd
 
-        # Orient plane normal toward food points
+        plane_model, _ = plane_fit_pcd.segment_plane(
+            distance_threshold=0.4, ransac_n=3, num_iterations=1500
+        )
+
+        # Orient plane normal toward food points above the plate
         a, b, c, d_val = [float(v) for v in plane_model]
-        pts_np = np.asarray(food_pcd.points)
-        cols_np = np.asarray(food_pcd.colors)
-        signed = pts_np[:, 0] * a + pts_np[:, 1] * b + pts_np[:, 2] * c + d_val
-        if np.mean(signed) < 0:
-            a, b, c, d_val = -a, -b, -c, -d_val
-            signed = -signed
-        above_mask = signed > 0.12
+        signed_all = clean_pts[:, 0] * a + clean_pts[:, 1] * b + clean_pts[:, 2] * c + d_val
+        non_plane_mask = np.abs(signed_all) > 0.4
+        if int(np.sum(non_plane_mask)) >= 10:
+            if float(np.mean(signed_all[non_plane_mask])) < 0:
+                a, b, c, d_val = -a, -b, -c, -d_val
+                signed_all = -signed_all
+
+        above_mask = signed_all > 0.35
         if int(np.sum(above_mask)) >= 10:
-            pts_np = pts_np[above_mask]
-            cols_np = cols_np[above_mask]
+            pts_np = clean_pts[above_mask]
+            cols_np = clean_cols[above_mask]
+        else:
+            pts_np = clean_pts
+            cols_np = clean_cols
 
         cand_pts = [tuple(p) for p in pts_np.tolist()]
         cand_cols = [

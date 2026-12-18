@@ -124,6 +124,7 @@ def run_gsplat_reconstruction(
     opacity_export_threshold: float = 0.25,
 ) -> Path:
     """Train 3D Gaussian Splatting on CUDA via `gsplat.rasterization` and export `.ply`."""
+    import random
     import numpy as np
     from PIL import Image
     import torch
@@ -132,6 +133,12 @@ def run_gsplat_reconstruction(
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU not available. Run Stage 3 on Google Colab Pro GPU or local RTX 4050.")
+
+    # Fixed seeds so repeated scans of the exact same video produce consistent 3D geometry
+    random.seed(42)
+    np.random.seed(42)
+    torch.manual_seed(42)
+    torch.cuda.manual_seed_all(42)
 
     txt_dir = colmap_dir / "sparse_txt"
     cameras = parse_cameras_txt(txt_dir / "cameras.txt")

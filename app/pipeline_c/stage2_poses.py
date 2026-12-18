@@ -224,6 +224,8 @@ def run_colmap_sparse(
         [
             colmap,
             "feature_extractor",
+            "--random_seed",
+            "42",
             "--database_path",
             str(db_path),
             "--image_path",
@@ -243,6 +245,8 @@ def run_colmap_sparse(
         [
             colmap,
             "sequential_matcher",
+            "--random_seed",
+            "42",
             "--database_path",
             str(db_path),
             "--SequentialMatching.overlap",
@@ -251,6 +255,8 @@ def run_colmap_sparse(
             "0",
             "--SiftMatching.use_gpu",
             use_gpu,
+            "--SiftMatching.num_threads",
+            "1",
         ],
         check=True,
         env=colmap_env,
@@ -260,6 +266,10 @@ def run_colmap_sparse(
         [
             colmap,
             "mapper",
+            "--random_seed",
+            "42",
+            "--Mapper.num_threads",
+            "1",
             "--database_path",
             str(db_path),
             "--image_path",

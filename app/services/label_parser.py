@@ -104,7 +104,7 @@ async def analyze_nutrition_label_with_gemini(
     timeout_s: float = 20.0,
 ) -> tuple[str, NutritionLabelData]:
     """Use Gemini Vision as a curved/messy Nutrition Facts label OCR + parser."""
-    key = (api_key if api_key is not None else settings.gemini_api_key).strip()
+    key = (api_key or "").strip() or settings.gemini_api_key.strip()
     if not key:
         raise RuntimeError("GEMINI_API_KEY is not configured for label photo OCR.")
 

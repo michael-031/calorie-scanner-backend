@@ -22,6 +22,7 @@ from app.schemas import (
     TwinMesh,
 )
 from app.services.density import (
+    _is_known_whole_food,
     calculate_macros_from_weight,
     fetch_usda_per_100g,
     get_food_reference,
@@ -95,6 +96,19 @@ def _run_module_subprocess(module: str, args: list[str]) -> None:
         raise RuntimeError(f"{module} failed (exit {res.returncode}): {err[-600:]}")
 
 
+def _looks_like_white_rice_rgb(points: list[list[float]]) -> bool:
+    """Detect bright neutral white/off-white food mounds (cooked white rice) when VLM is offline."""
+    rgb_pts = [p for p in points if len(p) >= 6]
+    if len(rgb_pts) < 12:
+        return False
+    n = len(rgb_pts)
+    mr = sum(float(p[3]) for p in rgb_pts) / n
+    mg = sum(float(p[4]) for p in rgb_pts) / n
+    mb = sum(float(p[5]) for p in rgb_pts) / n
+    spread = max(mr, mg, mb) - min(mr, mg, mb)
+    return mr >= 165.0 and mg >= 165.0 and mb >= 145.0 and spread <= 38.0
+
+
 async def run_3dgs_pipeline_job(
     job_id: str,
     video_path: Path,
@@ -102,6 +116,7 @@ async def run_3dgs_pipeline_job(
     reference_cm: float = 5.0,
     dry_run: Optional[bool] = None,
     trace_id: Optional[str] = None,
+    gemini_api_key: Optional[str] = None,
 ) -> NutritionEstimate:
     use_dry_run = settings.dry_run_mode if dry_run is None else dry_run
     tid = trace_id or get_trace_id()
@@ -137,13 +152,18 @@ async def run_3dgs_pipeline_job(
 
         # Stage 1b: Auto-identify the food in the video using Gemini Vision on the middle frame
         gemini_pred: Optional[GeminiFoodPrediction] = None
-        if not use_dry_run and settings.gemini_api_key.strip():
+        effective_gemini_key = settings.gemini_api_key.strip() or (gemini_api_key or "").strip()
+        if not use_dry_run and effective_gemini_key:
             extracted = sorted(frames_dir.glob("frame_*.jpg"))
             if extracted:
                 mid_frame = extracted[len(extracted) // 2]
                 try:
                     with trace_stage("gemini_video_food_id", job_id=job_id, trace_id=tid, spans_out=spans):
-                        gemini_pred = await analyze_food_with_gemini(mid_frame, food_hint=food_label)
+                        gemini_pred = await analyze_food_with_gemini(
+                            mid_frame,
+                            food_hint=food_label,
+                            api_key=effective_gemini_key,
+                        )
                 except Exception:
                     gemini_pred = None
 
@@ -200,10 +220,15 @@ async def run_3dgs_pipeline_job(
         # Stage 4: 3D Segmentation & Volume estimation (cm^3)
         update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.SEGMENT_AND_VOLUME, progress_pct=88, spans=spans)
         ref = get_food_reference(resolved_label)
+        known_whole_food = _is_known_whole_food(resolved_label)
         effective_density = (
-            gemini_pred.density_g_per_cm3
-            if (gemini_pred is not None and gemini_pred.density_g_per_cm3)
-            else ref.density_g_per_cm3
+            ref.density_g_per_cm3
+            if known_whole_food
+            else (
+                gemini_pred.density_g_per_cm3
+                if (gemini_pred is not None and gemini_pred.density_g_per_cm3)
+                else ref.density_g_per_cm3
+            )
         )
         scale_calibrated = False
         scale_method = "dry_run" if use_dry_run else "uncalibrated"
@@ -257,6 +282,13 @@ async def run_3dgs_pipeline_job(
                 scale_file = colmap_dir / "scale.json"
                 if scale_file.exists():
                     scale_method = json.loads(scale_file.read_text(encoding="utf-8")).get("method", "uncalibrated")
+
+                # Offline white-rice RGB fallback if no Gemini key and no explicit label was passed
+                if gemini_pred is None and not (food_label or "").strip() and _looks_like_white_rice_rgb(preview_points):
+                    resolved_label = "cooked rice"
+                    ref = get_food_reference(resolved_label)
+                    known_whole_food = True
+                    effective_density = ref.density_g_per_cm3
 
                 def _rescale_twin_geometry(lin_scale: float) -> None:
                     nonlocal dimensions_cm, preview_points, twin_mesh
@@ -329,7 +361,13 @@ async def run_3dgs_pipeline_job(
         update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.NUTRITION_LOOKUP, progress_pct=95, spans=spans)
         with trace_stage("nutrition_lookup", job_id=job_id, trace_id=tid, spans_out=spans):
             estimated_weight_g = round(volume_cm3 * effective_density, 1)
-            if gemini_pred is not None:
+            if gemini_pred is not None and known_whole_food:
+                # Use verified USDA density & macros per 100g for known staples (e.g. Cooked White Rice)
+                macros, _ = calculate_macros_from_weight(ref.label, estimated_weight_g)
+                source = f"3DGS + Gemini Vision ({settings.gemini_model}) · USDA Verified"
+                display_label = ref.label
+                confidence = gemini_pred.confidence
+            elif gemini_pred is not None:
                 usda_override = {
                     "calories": (gemini_pred.calories_kcal / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
                     "protein": (gemini_pred.protein_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,

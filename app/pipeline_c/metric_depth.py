@@ -21,7 +21,7 @@ from app.pipeline_c.colmap_io import CameraIntrinsics, CameraPose
 # Hypersim indoor metric depth training canonical focal ratio (~60 deg horizontal FOV)
 HYPERSIM_CANONICAL_FOCAL_RATIO = 0.866
 DEFAULT_TABLETOP_CAMERA_DIST_CM = 32.0
-METRIC_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Hypersim-Small"
+METRIC_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Hypersim-Small-hf"
 
 
 def collect_foreground_colmap_depths(
@@ -161,10 +161,19 @@ def estimate_scale_with_depth_anything(
                 w, h = pil_img.size
                 inputs = processor(images=pil_img, return_tensors="pt").to(device)
                 outputs = model(**inputs)
-                post = processor.post_process_depth_estimation(
-                    outputs, target_sizes=[(h, w)]
-                )
-                depth_np = post[0]["predicted_depth"].detach().cpu().numpy().astype(np.float32)
+                if hasattr(processor, "post_process_depth_estimation"):
+                    post = processor.post_process_depth_estimation(
+                        outputs, target_sizes=[(h, w)]
+                    )
+                    depth_tensor = post[0]["predicted_depth"]
+                else:
+                    depth_tensor = torch.nn.functional.interpolate(
+                        outputs.predicted_depth.unsqueeze(1),
+                        size=(h, w),
+                        mode="bicubic",
+                        align_corners=False,
+                    ).squeeze(1)[0]
+                depth_np = depth_tensor.detach().cpu().numpy().astype(np.float32)
                 depth_maps_m[img_name] = (depth_np, w, h)
     finally:
         del model, processor
