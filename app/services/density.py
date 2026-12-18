@@ -76,15 +76,26 @@ def calculate_macros_from_weight(
     return macros, "Local USDA Reference Table"
 
 
+EXCLUDED_USDA_TERMS = ("dehydrated", "powder", "dried", "chips", "candied", "freeze-dried")
+
+
 async def fetch_usda_per_100g(food_label: str) -> Optional[dict[str, float]]:
-    """Best-effort async lookup against USDA FoodData Central (falls back gracefully)."""
+    """Best-effort async lookup against USDA FoodData Central (avoids dehydrated/powder mismatches)."""
+    # For curated whole foods already in our verified USDA table, use exact local values
+    key = food_label.strip().lower()
+    if key in FOOD_DATABASE and key != "mixed meal":
+        return None
+    for ref in FOOD_DATABASE.values():
+        if ref.label.lower() == key and ref.label != "Plated Mixed Meal":
+            return None
+
     if not settings.usda_api_key:
         return None
     url = "https://api.nal.usda.gov/fdc/v1/foods/search"
     params = {
         "api_key": settings.usda_api_key,
         "query": food_label,
-        "pageSize": 1,
+        "pageSize": 5,
         "dataType": "Foundation,SR Legacy",
     }
     try:
@@ -95,7 +106,19 @@ async def fetch_usda_per_100g(food_label: str) -> Optional[dict[str, float]]:
             foods = resp.json().get("foods") or []
             if not foods:
                 return None
-            nutrients = foods[0].get("foodNutrients", [])
+
+            query_lower = food_label.lower()
+            chosen = None
+            for candidate in foods:
+                desc = (candidate.get("description") or "").lower()
+                if any(term in desc and term not in query_lower for term in EXCLUDED_USDA_TERMS):
+                    continue
+                chosen = candidate
+                break
+            if chosen is None:
+                chosen = foods[0]
+
+            nutrients = chosen.get("foodNutrients", [])
             result = {"calories": 0.0, "protein": 0.0, "carbs": 0.0, "fat": 0.0, "fiber": 0.0}
             for item in nutrients:
                 name = (item.get("nutrientName") or "").lower()

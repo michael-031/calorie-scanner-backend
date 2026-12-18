@@ -144,7 +144,17 @@ async def run_3dgs_pipeline_job(
                 )
                 vol_data = json.loads(volume_json.read_text(encoding="utf-8"))
                 volume_cm3 = float(vol_data["volume_cm3"])
-                note = f"3DGS reconstructed ({settings.max_frames} frames @ {settings.max_frame_height}p, ref={reference_cm} cm)."
+                scale_file = colmap_dir / "scale.json"
+                scale_method = "unknown"
+                if scale_file.exists():
+                    scale_method = json.loads(scale_file.read_text(encoding="utf-8")).get("method", "unknown")
+                if scale_method == "aruco_triangulation":
+                    note = f"3DGS reconstructed ({settings.max_frames} frames @ {settings.max_frame_height}p, ArUco calibrated {reference_cm} cm)."
+                else:
+                    note = (
+                        "Uncalibrated scale (ArUco marker not detected in video) — place the 5 cm ArUco card "
+                        "flat next to your plate for accurate cm³ and gram measurements."
+                    )
 
         # Stage 5: Density x Volume -> Weight (g) -> USDA Calories
         update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.NUTRITION_LOOKUP, progress_pct=95, spans=spans)
