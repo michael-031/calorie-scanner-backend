@@ -30,7 +30,7 @@ class Settings(BaseSettings):
 
     # External APIs (Fast Mode AI + Nutrition)
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     fast_mode_provider: str = "auto"  # auto | gemini | yolo
     usda_api_key: str = "DEMO_KEY"
 

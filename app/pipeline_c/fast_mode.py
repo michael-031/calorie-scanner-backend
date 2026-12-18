@@ -1,7 +1,7 @@
 """Pipeline C — Fast Mode: Single-photo AI food recognition.
 
 Provider priority (configurable via FAST_MODE_PROVIDER=auto|gemini|yolo):
-1. Gemini Vision (`gemini-2.5-flash` via REST): best accuracy for whole foods & plated meals.
+1. Gemini Vision (`gemini-3.5-flash-lite` via REST): best accuracy for whole foods & plated meals.
 2. Local YOLOv8n (`ultralytics`): offline fallback for common whole foods.
 3. Food hint / default serving + USDA lookup: guarantees graceful degradation.
 """
