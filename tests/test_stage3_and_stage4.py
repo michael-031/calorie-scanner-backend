@@ -74,6 +74,10 @@ def test_stage4_recovers_rectangular_block_volume_with_table_and_outliers(tmp_pa
     # True volume is 144.0 cm^3; voxelization tolerance within 10%
     assert 130.0 <= result["volume_cm3"] <= 158.0
     assert result["food_point_count"] >= 600
+    assert result["dimensions_cm"]["length_cm"] == 6.0
+    assert result["dimensions_cm"]["width_cm"] == 6.0
+    assert result["dimensions_cm"]["height_cm"] == 4.0
+    assert len(result["preview_points"]) > 50
 
 
 def test_stage4_recovers_hemisphere_apple_volume(tmp_path: Path):

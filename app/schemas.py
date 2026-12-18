@@ -34,15 +34,33 @@ class MacroBreakdown(BaseModel):
     fiber_g: float = 0.0
 
 
+class DimensionsCm(BaseModel):
+    length_cm: float
+    width_cm: float
+    height_cm: float
+
+
+class DigitalTwinPreview(BaseModel):
+    dimensions_cm: DimensionsCm
+    volume_cm3: float
+    estimated_weight_g: float
+    scale_calibrated: bool = False
+    point_count: int
+    # Normalized / centered [x, y, z, r, g, b] in cm for interactive mobile 3D preview
+    points: list[list[float]] = Field(default_factory=list)
+
+
 class NutritionEstimate(BaseModel):
     food_label: str
     confidence: float = Field(ge=0.0, le=1.0)
     volume_cm3: Optional[float] = None
+    dimensions_cm: Optional[DimensionsCm] = None
     density_g_per_cm3: Optional[float] = None
     estimated_weight_g: float
     macros: MacroBreakdown
     source: str
     notes: Optional[str] = None
+    digital_twin: Optional[DigitalTwinPreview] = None
 
 
 class TraceSpan(BaseModel):

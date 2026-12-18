@@ -23,8 +23,8 @@ from typing import Optional
 Point3D = tuple[float, float, float]
 
 
-def read_ascii_ply_points(ply_path: Path) -> list[Point3D]:
-    """Read vertex (x, y, z) coordinates from an ASCII PLY file (zero external deps)."""
+def read_ascii_ply_points_with_rgb(ply_path: Path) -> tuple[list[Point3D], list[tuple[int, int, int]]]:
+    """Read vertex (x, y, z) and optional (r, g, b) from an ASCII PLY file."""
     lines = ply_path.read_text(encoding="utf-8").splitlines()
     header_end = 0
     for idx, line in enumerate(lines):
@@ -33,10 +33,21 @@ def read_ascii_ply_points(ply_path: Path) -> list[Point3D]:
             break
 
     points: list[Point3D] = []
+    colors: list[tuple[int, int, int]] = []
     for line in lines[header_end:]:
         parts = line.split()
         if len(parts) >= 3:
             points.append((float(parts[0]), float(parts[1]), float(parts[2])))
+            if len(parts) >= 6:
+                colors.append((int(float(parts[3])), int(float(parts[4])), int(float(parts[5]))))
+            else:
+                colors.append((74, 222, 128))
+    return points, colors
+
+
+def read_ascii_ply_points(ply_path: Path) -> list[Point3D]:
+    """Read vertex (x, y, z) coordinates from an ASCII PLY file (zero external deps)."""
+    points, _ = read_ascii_ply_points_with_rgb(ply_path)
     return points
 
 
@@ -216,6 +227,69 @@ def compute_surface_column_volume_cm3(
     return round(sum(cell_max_height.values()) * cell_area, 2)
 
 
+def compute_dimensions_and_preview(
+    food_points: list[Point3D],
+    plane: tuple[float, float, float, float],
+    *,
+    max_preview_points: int = 320,
+) -> tuple[dict[str, float], list[list[float]]]:
+    """Compute plate-aligned (length_cm, width_cm, height_cm) and a centered 3D point cloud preview."""
+    if not food_points:
+        return {"length_cm": 0.0, "width_cm": 0.0, "height_cm": 0.0}, []
+
+    nx, ny, nz, d = plane
+    ref = (1.0, 0.0, 0.0) if abs(nx) < 0.9 else (0.0, 1.0, 0.0)
+    ux = ny * ref[2] - nz * ref[1]
+    uy = nz * ref[0] - nx * ref[2]
+    uz = nx * ref[1] - ny * ref[0]
+    u_norm = math.sqrt(ux * ux + uy * uy + uz * uz) or 1.0
+    ux, uy, uz = ux / u_norm, uy / u_norm, uz / u_norm
+
+    vx = ny * uz - nz * uy
+    vy = nz * ux - nx * uz
+    vz = nx * uy - ny * ux
+
+    projected: list[tuple[float, float, float]] = []
+    for x, y, z in food_points:
+        u = x * ux + y * uy + z * uz
+        v = x * vx + y * vy + z * vz
+        h = max(0.0, nx * x + ny * y + nz * z + d)
+        projected.append((u, v, h))
+
+    us = [p[0] for p in projected]
+    vs = [p[1] for p in projected]
+    hs = [p[2] for p in projected]
+    span_u = max(us) - min(us)
+    span_v = max(vs) - min(vs)
+    height_cm = max(hs)
+
+    length_cm = round(max(span_u, span_v), 1)
+    width_cm = round(min(span_u, span_v), 1)
+    height_cm = round(height_cm, 1)
+
+    # Center horizontally around (0, 0) and place bottom on y = 0 for mobile 3D viewer
+    cu = (max(us) + min(us)) / 2.0
+    cv = (max(vs) + min(vs)) / 2.0
+    ch = height_cm / 2.0
+
+    step = max(1, len(projected) // max_preview_points)
+    preview_pts: list[list[float]] = []
+    for u, v, h in projected[::step][:max_preview_points]:
+        # Height-tinted color (warm green -> bright yellow at peak) so 3D depth reads clearly
+        t = min(1.0, h / max(height_cm, 0.1))
+        r = int(round(34 + 210 * t))
+        g = int(round(197 + 45 * t))
+        b = int(round(94 - 50 * t))
+        preview_pts.append([round(u - cu, 2), round(h - ch, 2), round(v - cv, 2), r, g, b])
+
+    dims = {
+        "length_cm": length_cm,
+        "width_cm": width_cm,
+        "height_cm": height_cm,
+    }
+    return dims, preview_pts
+
+
 def estimate_volume_cm3(
     ply_path: Path,
     scale_json: Path,
@@ -290,13 +364,16 @@ def estimate_volume_cm3(
             food_pts, plane, voxel_size_cm=voxel_size_cm
         )
 
+    dimensions_cm, preview_points = compute_dimensions_and_preview(food_pts, plane)
     payload = {
         "volume_cm3": round(volume_cm3, 2),
+        "dimensions_cm": dimensions_cm,
         "convex_hull_cm3": convex_hull_cm3,
         "method": method,
         "food_point_count": int(len(food_pts)),
         "total_point_count": int(len(raw_points)),
         "cm_per_unit": cm_per_unit,
+        "preview_points": preview_points,
     }
     out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return payload
