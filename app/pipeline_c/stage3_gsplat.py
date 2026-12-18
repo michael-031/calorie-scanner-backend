@@ -119,7 +119,7 @@ def run_gsplat_reconstruction(
     images_dir: Path,
     colmap_dir: Path,
     out_ply: Path,
-    iterations: int = 7000,
+    iterations: int = 2500,
     max_gaussians: int = 200_000,
     opacity_export_threshold: float = 0.25,
 ) -> Path:
@@ -142,7 +142,9 @@ def run_gsplat_reconstruction(
         xyz_list = xyz_list[:max_gaussians]
         rgb_list = rgb_list[:max_gaussians]
 
-    # Load calibrated training views onto CPU (stream to GPU one view per step to save VRAM)
+    device = torch.device("cuda")
+
+    # Pre-load the <=30 small 720p frames onto GPU once (~40 MB VRAM) to avoid 2500+ CPU->GPU copies
     views: list[dict] = []
     for img_name, pose in sorted(poses.items()):
         img_path = images_dir / img_name
@@ -156,15 +158,16 @@ def run_gsplat_reconstruction(
         K = torch.tensor(
             [[cam.fx * sx, 0.0, cam.cx * sx], [0.0, cam.fy * sy, cam.cy * sy], [0.0, 0.0, 1.0]],
             dtype=torch.float32,
-        )
-        viewmat = torch.tensor(build_viewmat_4x4(pose), dtype=torch.float32)
-        gt = torch.from_numpy(np.asarray(pil_img, dtype=np.float32) / 255.0)  # [H, W, 3]
-        views.append({"gt": gt, "viewmat": viewmat, "K": K, "width": w, "height": h})
+            device=device,
+        ).unsqueeze(0)
+        viewmat = torch.tensor(build_viewmat_4x4(pose), dtype=torch.float32, device=device).unsqueeze(0)
+        gt = torch.from_numpy(np.asarray(pil_img, dtype=np.float32) / 255.0).to(device)
+        gt_chw = gt.permute(2, 0, 1).unsqueeze(0)
+        views.append({"gt": gt, "gt_chw": gt_chw, "viewmat": viewmat, "K": K, "width": w, "height": h})
 
     if len(views) < 2:
         raise RuntimeError(f"Need at least 2 calibrated views to train gsplat, found {len(views)}.")
 
-    device = torch.device("cuda")
     scene_radius = compute_scene_radius(xyz_list)
     initial_count = len(xyz_list)
 
@@ -196,9 +199,9 @@ def run_gsplat_reconstruction(
 
     for step in range(1, iterations + 1):
         view = views[(step - 1) % len(views)]
-        gt = view["gt"].to(device, non_blocking=True)
-        viewmat = view["viewmat"].unsqueeze(0).to(device, non_blocking=True)
-        K = view["K"].unsqueeze(0).to(device, non_blocking=True)
+        gt = view["gt"]
+        viewmat = view["viewmat"]
+        K = view["K"]
 
         optimizer.zero_grad(set_to_none=True)
         renders, _, _ = rasterization(
@@ -215,7 +218,7 @@ def run_gsplat_reconstruction(
         )
         pred = renders[0].clamp(0.0, 1.0)
         l1 = F.l1_loss(pred, gt)
-        ssim = _ssim_loss(pred.permute(2, 0, 1).unsqueeze(0), gt.permute(2, 0, 1).unsqueeze(0))
+        ssim = _ssim_loss(pred.permute(2, 0, 1).unsqueeze(0), view["gt_chw"])
         loss = 0.8 * l1 + 0.2 * ssim
         loss.backward()
 

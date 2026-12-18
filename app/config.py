@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     # Pipeline C hardware limits
     max_frames: int = 30
     max_frame_height: int = 720
-    gsplat_iterations: int = 7000
+    gsplat_iterations: int = 2500
     max_gaussians: int = 200_000
     colmap_max_features: int = 2048
 
