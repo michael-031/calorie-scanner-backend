@@ -25,6 +25,7 @@ from app.services.density import (
     fetch_usda_per_100g,
     get_food_reference,
 )
+from app.services.gemini_vision import GeminiFoodPrediction, analyze_food_with_gemini
 from app.services.job_store import update_job_stage
 
 
@@ -68,7 +69,7 @@ def _run_module_subprocess(module: str, args: list[str]) -> None:
 async def run_3dgs_pipeline_job(
     job_id: str,
     video_path: Path,
-    food_label: str = "apple",
+    food_label: Optional[str] = None,
     reference_cm: float = 5.0,
     dry_run: Optional[bool] = None,
     trace_id: Optional[str] = None,
@@ -104,6 +105,24 @@ async def run_3dgs_pipeline_job(
                         str(settings.max_frame_height),
                     ],
                 )
+
+        # Stage 1b: Auto-identify the food in the video using Gemini Vision on the middle frame
+        gemini_pred: Optional[GeminiFoodPrediction] = None
+        if not use_dry_run and settings.gemini_api_key.strip():
+            extracted = sorted(frames_dir.glob("frame_*.jpg"))
+            if extracted:
+                mid_frame = extracted[len(extracted) // 2]
+                try:
+                    with trace_stage("gemini_video_food_id", job_id=job_id, trace_id=tid, spans_out=spans):
+                        gemini_pred = await analyze_food_with_gemini(mid_frame, food_hint=food_label)
+                except Exception:
+                    gemini_pred = None
+
+        resolved_label = (
+            gemini_pred.food_label
+            if gemini_pred is not None
+            else ((food_label or "").strip() or "mixed meal")
+        )
 
         # Stage 2: COLMAP sparse pose + reference scale recovery
         update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.COLMAP_POSES, progress_pct=40, spans=spans)
@@ -151,7 +170,7 @@ async def run_3dgs_pipeline_job(
 
         # Stage 4: 3D Segmentation & Volume estimation (cm^3)
         update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.SEGMENT_AND_VOLUME, progress_pct=88, spans=spans)
-        ref = get_food_reference(food_label)
+        ref = get_food_reference(resolved_label)
         scale_calibrated = False
         preview_points: list[list[float]] = []
         with trace_stage("segment_and_volume", job_id=job_id, trace_id=tid, spans_out=spans):
@@ -186,20 +205,58 @@ async def run_3dgs_pipeline_job(
                 if scale_file.exists():
                     scale_method = json.loads(scale_file.read_text(encoding="utf-8")).get("method", "unknown")
                 scale_calibrated = scale_method == "aruco_triangulation"
-                if scale_calibrated:
+
+                # Zero-card fallback: when ArUco isn't present, anchor uncalibrated 3DGS scale
+                # to Gemini Vision's visual weight estimate so size/weight aren't 10x inflated.
+                if not scale_calibrated and gemini_pred is not None and volume_cm3 > 0:
+                    target_vol = max(gemini_pred.estimated_weight_g / ref.density_g_per_cm3, 1.0)
+                    lin_scale = (target_vol / volume_cm3) ** (1.0 / 3.0)
+                    volume_cm3 = round(target_vol, 1)
+                    dimensions_cm = DimensionsCm(
+                        length_cm=round(dimensions_cm.length_cm * lin_scale, 1),
+                        width_cm=round(dimensions_cm.width_cm * lin_scale, 1),
+                        height_cm=round(dimensions_cm.height_cm * lin_scale, 1),
+                    )
+                    preview_points = [
+                        [round(p[0] * lin_scale, 2), round(p[1] * lin_scale, 2), round(p[2] * lin_scale, 2), p[3], p[4], p[5]]
+                        for p in preview_points
+                    ]
+                    note = (
+                        f"Identified '{resolved_label}' via Gemini Vision and AI-scaled 3DGS digital twin "
+                        f"(no ArUco card detected)."
+                    )
+                elif scale_calibrated:
                     note = f"3DGS reconstructed ({settings.max_frames} frames @ {settings.max_frame_height}p, ArUco calibrated {reference_cm} cm)."
                 else:
                     note = (
-                        "Uncalibrated scale (ArUco marker not detected in video) — place the 5 cm ArUco card "
-                        "flat next to your plate for accurate cm³ and gram measurements."
+                        "Uncalibrated scale (ArUco marker not detected and GEMINI_API_KEY not set in Colab) — "
+                        "set GEMINI_API_KEY in Cell 7 for AI auto-ID & auto-scaling, or place the 5 cm ArUco card."
                     )
 
-        # Stage 5: Density x Volume -> Weight (g) -> USDA Calories
+        # Stage 5: Density x Volume -> Weight (g) -> Calories & Macros
         update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.NUTRITION_LOOKUP, progress_pct=95, spans=spans)
         with trace_stage("nutrition_lookup", job_id=job_id, trace_id=tid, spans_out=spans):
             estimated_weight_g = round(volume_cm3 * ref.density_g_per_cm3, 1)
-            usda = None if use_dry_run else await fetch_usda_per_100g(ref.label)
-            macros, source = calculate_macros_from_weight(ref.label, estimated_weight_g, usda_override=usda)
+            if gemini_pred is not None:
+                # Scale Gemini's per-100g macro profile to the 3DGS estimated weight
+                g_scale = estimated_weight_g / max(gemini_pred.estimated_weight_g, 1.0)
+                usda_override = {
+                    "calories": (gemini_pred.calories_kcal / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
+                    "protein": (gemini_pred.protein_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
+                    "carbs": (gemini_pred.carbs_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
+                    "fat": (gemini_pred.fat_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
+                    "fiber": (gemini_pred.fiber_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
+                }
+                _ = g_scale
+                macros, _ = calculate_macros_from_weight(resolved_label, estimated_weight_g, usda_override=usda_override)
+                source = f"3DGS + Gemini Vision ({settings.gemini_model})"
+                display_label = gemini_pred.food_label
+                confidence = gemini_pred.confidence
+            else:
+                usda = None if use_dry_run else await fetch_usda_per_100g(ref.label)
+                macros, source = calculate_macros_from_weight(ref.label, estimated_weight_g, usda_override=usda)
+                display_label = ref.label
+                confidence = 0.91 if not use_dry_run else 0.85
 
         digital_twin = DigitalTwinPreview(
             dimensions_cm=dimensions_cm,
@@ -210,8 +267,8 @@ async def run_3dgs_pipeline_job(
             points=preview_points,
         )
         estimate = NutritionEstimate(
-            food_label=ref.label,
-            confidence=0.91 if not use_dry_run else 0.85,
+            food_label=display_label,
+            confidence=confidence,
             volume_cm3=round(volume_cm3, 1),
             dimensions_cm=dimensions_cm,
             density_g_per_cm3=ref.density_g_per_cm3,

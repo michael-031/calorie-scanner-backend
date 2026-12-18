@@ -110,7 +110,7 @@ async def scan_fast_photo(
 async def scan_3dgs_video(
     background_tasks: BackgroundTasks,
     video: UploadFile = File(...),
-    food_label: str = Form(default="apple"),
+    food_label: Optional[str] = Form(default=None),
     reference_cm: float = Form(default=5.0),
 ) -> ScanJob:
     """High-Accuracy Mode: 3-5s orbit video -> async subprocess-isolated 3DGS volume pipeline."""
