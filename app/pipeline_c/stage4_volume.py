@@ -19,6 +19,8 @@ import random
 from pathlib import Path
 from typing import Optional
 
+from app.pipeline_c.food_mask import run_multiview_food_carving
+
 
 Point3D = tuple[float, float, float]
 
@@ -481,14 +483,76 @@ def compute_dimensions_and_preview(
     return dims, preview_pts, mesh
 
 
+def trim_plate_apron_points(
+    food_pts: list[Point3D],
+    food_colors: list[tuple[int, int, int]],
+    plane: tuple[float, float, float, float],
+    *,
+    max_food_radius_cm: float = 15.0,
+) -> tuple[list[Point3D], list[tuple[int, int, int]]]:
+    """Strip raised plate-rim aprons and distant background points around the central food mound."""
+    if len(food_pts) < 24:
+        return food_pts, food_colors
+
+    nx, ny, nz, d = plane
+    ref = (1.0, 0.0, 0.0) if abs(nx) < 0.9 else (0.0, 1.0, 0.0)
+    ux = ny * ref[2] - nz * ref[1]
+    uy = nz * ref[0] - nx * ref[2]
+    uz = nx * ref[1] - ny * ref[0]
+    u_norm = math.sqrt(ux * ux + uy * uy + uz * uz) or 1.0
+    ux, uy, uz = ux / u_norm, uy / u_norm, uz / u_norm
+    vx = ny * uz - nz * uy
+    vy = nz * ux - nx * uz
+    vz = nx * uy - ny * ux
+
+    uvh: list[tuple[float, float, float]] = []
+    for x, y, z in food_pts:
+        u = x * ux + y * uy + z * uz
+        v = x * vx + y * vy + z * vz
+        h = max(0.0, nx * x + ny * y + nz * z + d)
+        uvh.append((u, v, h))
+
+    h_max = max(p[2] for p in uvh)
+    if h_max <= 1e-4:
+        return food_pts, food_colors
+
+    # Height-squared weighted centroid locks onto the food mound rather than a flat plate apron
+    w_sum = sum(p[2] * p[2] + 1e-4 for p in uvh)
+    cu = sum(p[0] * (p[2] * p[2] + 1e-4) for p in uvh) / w_sum
+    cv = sum(p[1] * (p[2] * p[2] + 1e-4) for p in uvh) / w_sum
+
+    radii = sorted(math.hypot(u - cu, v - cv) for u, v, _ in uvh)
+    r95 = radii[min(len(radii) - 1, int(0.95 * len(radii)))]
+    apron_r_thresh = 0.65 * r95
+    apron_h_thresh = 0.18 * h_max
+
+    trimmed_pts: list[Point3D] = []
+    trimmed_cols: list[tuple[int, int, int]] = []
+    for pt, col, (u, v, h) in zip(food_pts, food_colors, uvh):
+        r = math.hypot(u - cu, v - cv)
+        if r > max_food_radius_cm:
+            continue
+        if r > apron_r_thresh and h < apron_h_thresh:
+            continue
+        trimmed_pts.append(pt)
+        trimmed_cols.append(col)
+
+    if len(trimmed_pts) < 20:
+        return food_pts, food_colors
+    return trimmed_pts, trimmed_cols
+
+
 def estimate_volume_cm3(
     ply_path: Path,
     scale_json: Path,
     out_json: Path,
     *,
     voxel_size_cm: float = 0.4,
+    images_dir: Optional[Path] = None,
+    colmap_dir: Optional[Path] = None,
+    food_box_2d: Optional[list[float]] = None,
 ) -> dict:
-    """Segment food from table/plate via RANSAC + DBSCAN and compute volume in cm^3."""
+    """Segment food from table/plate via RANSAC + 2D->3D Food Masking + DBSCAN and compute volume."""
     scale_meta = json.loads(scale_json.read_text(encoding="utf-8"))
     cm_per_unit = float(scale_meta.get("cm_per_colmap_unit", 10.0))
 
@@ -531,20 +595,46 @@ def estimate_volume_cm3(
         if np.mean(signed) < 0:
             a, b, c, d_val = -a, -b, -c, -d_val
             signed = -signed
-        above_mask = signed > 0
+        above_mask = signed > 0.12
         if int(np.sum(above_mask)) >= 10:
             pts_np = pts_np[above_mask]
             cols_np = cols_np[above_mask]
-            food_pcd.points = o3d.utility.Vector3dVector(pts_np)
-            food_pcd.colors = o3d.utility.Vector3dVector(cols_np)
 
-        # DBSCAN clustering to keep dominant food cluster
+        cand_pts = [tuple(p) for p in pts_np.tolist()]
+        cand_cols = [
+            (int(c[0]), int(c[1]), int(c[2]))
+            for c in np.clip(np.round(cols_np * 255.0), 0, 255).astype(int).tolist()
+        ]
+        # 2D -> 3D Multi-view food space carving strips plate rim & room background before clustering
+        cand_pts, cand_cols = run_multiview_food_carving(
+            cand_pts,
+            cand_cols,
+            cm_per_unit=cm_per_unit,
+            images_dir=images_dir,
+            colmap_dir=colmap_dir,
+            food_box_2d=food_box_2d,
+        )
+
+        food_pcd = o3d.geometry.PointCloud()
+        food_pcd.points = o3d.utility.Vector3dVector(np.asarray(cand_pts, dtype=np.float64))
+        food_pcd.colors = o3d.utility.Vector3dVector(np.asarray(cand_cols, dtype=np.float64) / 255.0)
+
+        # Center-weighted DBSCAN clustering prefers foreground food over distant kitchen furniture
         labels = np.array(food_pcd.cluster_dbscan(eps=1.2, min_points=12, print_progress=False))
-        valid_labels = labels[labels >= 0]
+        valid_labels = np.unique(labels[labels >= 0])
         all_pts = np.asarray(food_pcd.points)
         all_cols = np.clip(np.round(np.asarray(food_pcd.colors) * 255.0), 0, 255).astype(int)
         if len(valid_labels) > 0:
-            best_lbl = int(np.bincount(valid_labels).argmax())
+            scene_center = np.median(all_pts, axis=0)
+            best_lbl = int(valid_labels[0])
+            best_score = -1.0
+            for lbl in valid_labels:
+                c_pts = all_pts[labels == lbl]
+                dist = float(np.linalg.norm(np.mean(c_pts, axis=0) - scene_center))
+                score = float(len(c_pts)) / (1.0 + 0.15 * dist)
+                if score > best_score:
+                    best_score = score
+                    best_lbl = int(lbl)
             sel = labels == best_lbl
             food_pts = [tuple(p) for p in all_pts[sel].tolist()]
             food_colors = [(int(c[0]), int(c[1]), int(c[2])) for c in all_cols[sel].tolist()]
@@ -553,17 +643,28 @@ def estimate_volume_cm3(
             food_colors = [(int(c[0]), int(c[1]), int(c[2])) for c in all_cols.tolist()]
 
         plane = (a, b, c, d_val)
+        food_pts, food_colors = trim_plate_apron_points(food_pts, food_colors, plane)
         volume_cm3 = compute_surface_column_volume_cm3(
             food_pts, plane, voxel_size_cm=voxel_size_cm
         )
         if len(food_pts) >= 4:
             hull = trimesh.Trimesh(vertices=np.asarray(food_pts)).convex_hull
             convex_hull_cm3 = round(float(abs(hull.volume)), 2)
-        method = "open3d_ransac_dbscan_column_voxel"
+        method = "open3d_hybrid_carved_column_voxel"
     except ImportError:
         above_plane, plane = remove_dominant_plane_ransac(scaled_pts, distance_threshold_cm=0.4)
-        food_pts = cluster_points_dbscan(above_plane, eps_cm=1.2, min_points=8)
+        above_cols = [color_by_pt.get(p, (232, 222, 200)) for p in above_plane]
+        carved_pts, _ = run_multiview_food_carving(
+            above_plane,
+            above_cols,
+            cm_per_unit=cm_per_unit,
+            images_dir=images_dir,
+            colmap_dir=colmap_dir,
+            food_box_2d=food_box_2d,
+        )
+        food_pts = cluster_points_dbscan(carved_pts, eps_cm=1.2, min_points=8)
         food_colors = [color_by_pt.get(p, (232, 222, 200)) for p in food_pts]
+        food_pts, food_colors = trim_plate_apron_points(food_pts, food_colors, plane)
         volume_cm3 = compute_surface_column_volume_cm3(
             food_pts, plane, voxel_size_cm=voxel_size_cm
         )
@@ -592,10 +693,25 @@ def main() -> None:
     parser.add_argument("--scale-json", type=Path, required=True)
     parser.add_argument("--out-json", type=Path, required=True)
     parser.add_argument("--voxel-size-cm", type=float, default=0.4)
+    parser.add_argument("--images-dir", type=Path, default=None)
+    parser.add_argument("--colmap-dir", type=Path, default=None)
+    parser.add_argument("--food-box-json", type=Path, default=None)
     args = parser.parse_args()
 
+    food_box_2d: Optional[list[float]] = None
+    if args.food_box_json and args.food_box_json.exists():
+        box_data = json.loads(args.food_box_json.read_text(encoding="utf-8"))
+        if isinstance(box_data.get("food_box_2d"), list) and len(box_data["food_box_2d"]) == 4:
+            food_box_2d = [float(v) for v in box_data["food_box_2d"]]
+
     res = estimate_volume_cm3(
-        args.ply, args.scale_json, args.out_json, voxel_size_cm=args.voxel_size_cm
+        args.ply,
+        args.scale_json,
+        args.out_json,
+        voxel_size_cm=args.voxel_size_cm,
+        images_dir=args.images_dir,
+        colmap_dir=args.colmap_dir,
+        food_box_2d=food_box_2d,
     )
     print(
         f"[Stage 4] Estimated volume: {res['volume_cm3']} cm^3 "

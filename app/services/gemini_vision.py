@@ -16,18 +16,22 @@ from app.config import settings
 GEMINI_FOOD_PROMPT = """You are a clinical nutritionist and computer-vision portion estimator.
 Analyze the food in this photo and return ONLY valid JSON with this exact schema:
 {
-  "food_label": "short specific food name (e.g. Grilled Chicken Breast with White Rice)",
-  "estimated_weight_g": 220.0,
-  "confidence": 0.88,
-  "calories_kcal": 380.0,
-  "protein_g": 38.0,
-  "carbs_g": 42.0,
-  "fat_g": 6.5,
-  "fiber_g": 1.2,
-  "reasoning": "one concise sentence explaining the visual portion estimate"
+  "food_label": "short specific food name (e.g. Cooked White Rice, Grilled Chicken Breast)",
+  "estimated_weight_g": 240.0,
+  "density_g_per_cm3": 0.85,
+  "confidence": 0.90,
+  "calories_kcal": 312.0,
+  "protein_g": 6.5,
+  "carbs_g": 67.7,
+  "fat_g": 0.7,
+  "fiber_g": 1.0,
+  "food_box_2d": [220, 240, 780, 760],
+  "reasoning": "one concise sentence explaining the visual portion estimate (e.g. ~1.5 cups cooked rice on a dinner plate)"
 }
 Rules:
-- Use realistic cooked/edible portion weights in grams based on visual cues (plate, bowl, hand, utensils).
+- Use realistic cooked/edible portion weights in grams based on visual cues (grain size, plate rim, bowl, utensils, hand).
+- `food_box_2d` is [ymin, xmin, ymax, xmax] normalized 0..1000 tightly enclosing ONLY the edible food (exclude the outer plate rim and table background).
+- `density_g_per_cm3` is typical bulk density of the food (e.g. cooked rice ~0.85, meat ~1.05, fruit ~0.85-0.95, bread ~0.35).
 - If the user provided a food hint, use it to disambiguate ingredients, but rely on the image for portion size.
 - All numeric fields must be non-negative numbers.
 """
@@ -44,6 +48,8 @@ class GeminiFoodPrediction:
     fat_g: float
     fiber_g: float
     reasoning: str
+    density_g_per_cm3: Optional[float] = None
+    food_box_2d: Optional[list[float]] = None
 
 
 def _guess_mime_type(image_path: Path) -> str:
@@ -62,6 +68,26 @@ def _parse_gemini_json(raw_text: str) -> GeminiFoodPrediction:
     weight_g = max(float(data.get("estimated_weight_g", 150.0)), 1.0)
     confidence = max(0.0, min(1.0, float(data.get("confidence", 0.8))))
 
+    raw_density = data.get("density_g_per_cm3")
+    density: Optional[float] = None
+    if raw_density is not None:
+        try:
+            d_val = float(raw_density)
+            if 0.15 <= d_val <= 1.6:
+                density = round(d_val, 3)
+        except (TypeError, ValueError):
+            density = None
+
+    raw_box = data.get("food_box_2d")
+    food_box: Optional[list[float]] = None
+    if isinstance(raw_box, list) and len(raw_box) == 4:
+        try:
+            b_vals = [max(0.0, min(1000.0, float(v))) for v in raw_box]
+            if b_vals[2] > b_vals[0] + 20 and b_vals[3] > b_vals[1] + 20:
+                food_box = b_vals
+        except (TypeError, ValueError):
+            food_box = None
+
     return GeminiFoodPrediction(
         food_label=str(data.get("food_label") or "Plated Meal").strip(),
         estimated_weight_g=round(weight_g, 1),
@@ -72,6 +98,8 @@ def _parse_gemini_json(raw_text: str) -> GeminiFoodPrediction:
         fat_g=max(0.0, round(float(data.get("fat_g", 0.0)), 1)),
         fiber_g=max(0.0, round(float(data.get("fiber_g", 0.0)), 1)),
         reasoning=str(data.get("reasoning") or "").strip(),
+        density_g_per_cm3=density,
+        food_box_2d=food_box,
     )
 
 

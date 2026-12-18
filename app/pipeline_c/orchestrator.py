@@ -200,30 +200,49 @@ async def run_3dgs_pipeline_job(
         # Stage 4: 3D Segmentation & Volume estimation (cm^3)
         update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.SEGMENT_AND_VOLUME, progress_pct=88, spans=spans)
         ref = get_food_reference(resolved_label)
+        effective_density = (
+            gemini_pred.density_g_per_cm3
+            if (gemini_pred is not None and gemini_pred.density_g_per_cm3)
+            else ref.density_g_per_cm3
+        )
         scale_calibrated = False
+        scale_method = "dry_run" if use_dry_run else "uncalibrated"
         preview_points: list[list[float]] = []
         twin_mesh: Optional[TwinMesh] = None
         with trace_stage("segment_and_volume", job_id=job_id, trace_id=tid, spans_out=spans):
             if use_dry_run:
                 await asyncio.sleep(0.05)
-                volume_cm3 = round(ref.default_serving_g / ref.density_g_per_cm3, 1)
+                volume_cm3 = round(ref.default_serving_g / effective_density, 1)
                 dimensions_cm, preview_points, twin_mesh = _generate_dry_run_twin_points(volume_cm3)
                 note = (
                     "Dry-run mode active — simulated 3DGS digital twin using local reference density. "
                     "Set DRY_RUN_MODE=false on Colab Pro for live 3DGS."
                 )
             else:
+                stage4_args = [
+                    "--ply",
+                    str(ply_path),
+                    "--scale-json",
+                    str(colmap_dir / "scale.json"),
+                    "--out-json",
+                    str(volume_json),
+                    "--images-dir",
+                    str(frames_dir),
+                    "--colmap-dir",
+                    str(colmap_dir),
+                ]
+                if gemini_pred is not None and gemini_pred.food_box_2d:
+                    food_box_path = run_dir / "food_box.json"
+                    food_box_path.write_text(
+                        json.dumps({"food_box_2d": gemini_pred.food_box_2d}),
+                        encoding="utf-8",
+                    )
+                    stage4_args.extend(["--food-box-json", str(food_box_path)])
+
                 await asyncio.to_thread(
                     _run_module_subprocess,
                     "app.pipeline_c.stage4_volume",
-                    [
-                        "--ply",
-                        str(ply_path),
-                        "--scale-json",
-                        str(colmap_dir / "scale.json"),
-                        "--out-json",
-                        str(volume_json),
-                    ],
+                    stage4_args,
                 )
                 vol_data = json.loads(volume_json.read_text(encoding="utf-8"))
                 volume_cm3 = float(vol_data["volume_cm3"])
@@ -236,17 +255,11 @@ async def run_3dgs_pipeline_job(
                     faces=raw_mesh.get("faces") or [],
                 )
                 scale_file = colmap_dir / "scale.json"
-                scale_method = "unknown"
                 if scale_file.exists():
-                    scale_method = json.loads(scale_file.read_text(encoding="utf-8")).get("method", "unknown")
-                scale_calibrated = scale_method == "aruco_triangulation"
+                    scale_method = json.loads(scale_file.read_text(encoding="utf-8")).get("method", "uncalibrated")
 
-                # Zero-card fallback: when ArUco isn't present, anchor uncalibrated 3DGS scale
-                # to Gemini Vision's visual weight estimate so size/weight aren't 10x inflated.
-                if not scale_calibrated and gemini_pred is not None and volume_cm3 > 0:
-                    target_vol = max(gemini_pred.estimated_weight_g / ref.density_g_per_cm3, 1.0)
-                    lin_scale = (target_vol / volume_cm3) ** (1.0 / 3.0)
-                    volume_cm3 = round(target_vol, 1)
+                def _rescale_twin_geometry(lin_scale: float) -> None:
+                    nonlocal dimensions_cm, preview_points, twin_mesh
                     dimensions_cm = DimensionsCm(
                         length_cm=round(dimensions_cm.length_cm * lin_scale, 1),
                         width_cm=round(dimensions_cm.width_cm * lin_scale, 1),
@@ -264,25 +277,59 @@ async def run_3dgs_pipeline_job(
                             ],
                             faces=twin_mesh.faces,
                         )
-                    note = (
-                        f"Identified '{resolved_label}' via Gemini Vision and AI-scaled 3DGS digital twin "
-                        f"(no ArUco card detected)."
-                    )
-                elif scale_calibrated:
+
+                if scale_method == "aruco_triangulation":
+                    scale_calibrated = True
                     note = f"3DGS reconstructed ({settings.max_frames} frames @ {settings.max_frame_height}p, ArUco calibrated {reference_cm} cm)."
-                else:
+                elif gemini_pred is not None and volume_cm3 > 0:
+                    target_vol = max(gemini_pred.estimated_weight_g / effective_density, 5.0)
+                    if scale_method == "metric_depth_ai":
+                        ratio = volume_cm3 / target_vol
+                        if 0.45 <= ratio <= 2.2:
+                            # Agreeing Metric Depth + Gemini Vision: geometric log-fusion favoring 3DGS
+                            fused_vol = (volume_cm3 ** 0.65) * (target_vol ** 0.35)
+                        else:
+                            # Metric depth outlier: clamp smoothly around Gemini visual portion prior
+                            fused_vol = max(
+                                0.55 * target_vol,
+                                min(1.55 * target_vol, (volume_cm3 ** 0.25) * (target_vol ** 0.75)),
+                            )
+                        scale_method = "hybrid_depth_gemini"
+                    else:
+                        fused_vol = target_vol
+                        scale_method = "gemini_visual_scale"
+
+                    lin_scale = (fused_vol / volume_cm3) ** (1.0 / 3.0)
+                    volume_cm3 = round(fused_vol, 1)
+                    _rescale_twin_geometry(lin_scale)
+                    scale_calibrated = True
                     note = (
-                        "Uncalibrated scale (ArUco marker not detected and GEMINI_API_KEY not set in Colab) — "
-                        "set GEMINI_API_KEY in Cell 7 for AI auto-ID & auto-scaling, or place the 5 cm ArUco card."
+                        f"Auto-scaled 3DGS digital twin via Hybrid Metric Depth + Gemini Vision "
+                        f"({gemini_pred.reasoning})"
+                        if gemini_pred.reasoning
+                        else f"Auto-scaled 3DGS digital twin for '{resolved_label}' (zero reference card needed)."
+                    )
+                else:
+                    # Pure zero-key geometric path (Metric Depth AI or Camera Distance Prior):
+                    # enforce physical single-plate portion sanity bounds (<= 25 cm length, <= 650 cm^3)
+                    scale_calibrated = scale_method == "metric_depth_ai"
+                    if volume_cm3 > 650.0 or dimensions_cm.length_cm > 25.0:
+                        vol_cap_scale = (450.0 / volume_cm3) ** (1.0 / 3.0) if volume_cm3 > 650.0 else 1.0
+                        len_cap_scale = (18.0 / dimensions_cm.length_cm) if dimensions_cm.length_cm > 25.0 else 1.0
+                        lin_scale = min(vol_cap_scale, len_cap_scale)
+                        volume_cm3 = round(volume_cm3 * (lin_scale ** 3), 1)
+                        _rescale_twin_geometry(lin_scale)
+                        scale_method = f"{scale_method}_clamped"
+                    note = (
+                        f"Zero-card 3DGS ({scale_method}). Add GEMINI_API_KEY in Colab Secrets for "
+                        f"automatic food identification & Hybrid Depth+AI portion fusion."
                     )
 
         # Stage 5: Density x Volume -> Weight (g) -> Calories & Macros
         update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.NUTRITION_LOOKUP, progress_pct=95, spans=spans)
         with trace_stage("nutrition_lookup", job_id=job_id, trace_id=tid, spans_out=spans):
-            estimated_weight_g = round(volume_cm3 * ref.density_g_per_cm3, 1)
+            estimated_weight_g = round(volume_cm3 * effective_density, 1)
             if gemini_pred is not None:
-                # Scale Gemini's per-100g macro profile to the 3DGS estimated weight
-                g_scale = estimated_weight_g / max(gemini_pred.estimated_weight_g, 1.0)
                 usda_override = {
                     "calories": (gemini_pred.calories_kcal / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
                     "protein": (gemini_pred.protein_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
@@ -290,7 +337,6 @@ async def run_3dgs_pipeline_job(
                     "fat": (gemini_pred.fat_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
                     "fiber": (gemini_pred.fiber_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
                 }
-                _ = g_scale
                 macros, _ = calculate_macros_from_weight(resolved_label, estimated_weight_g, usda_override=usda_override)
                 source = f"3DGS + Gemini Vision ({settings.gemini_model})"
                 display_label = gemini_pred.food_label
@@ -306,6 +352,7 @@ async def run_3dgs_pipeline_job(
             volume_cm3=round(volume_cm3, 1),
             estimated_weight_g=estimated_weight_g,
             scale_calibrated=scale_calibrated,
+            scale_method=scale_method,
             point_count=len(preview_points),
             points=preview_points,
             mesh=twin_mesh,
@@ -315,7 +362,7 @@ async def run_3dgs_pipeline_job(
             confidence=confidence,
             volume_cm3=round(volume_cm3, 1),
             dimensions_cm=dimensions_cm,
-            density_g_per_cm3=ref.density_g_per_cm3,
+            density_g_per_cm3=effective_density,
             estimated_weight_g=estimated_weight_g,
             macros=macros,
             source=source,

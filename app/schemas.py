@@ -52,6 +52,7 @@ class DigitalTwinPreview(BaseModel):
     volume_cm3: float
     estimated_weight_g: float
     scale_calibrated: bool = False
+    scale_method: str = "uncalibrated"
     point_count: int
     # Normalized / centered [x, y, z, r, g, b] in cm for point fallback
     points: list[list[float]] = Field(default_factory=list)

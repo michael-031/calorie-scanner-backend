@@ -26,6 +26,8 @@ from app.pipeline_c.colmap_io import (
     parse_cameras_txt,
     parse_images_txt,
 )
+from app.pipeline_c.metric_depth import recover_zero_card_metric_scale
+from app.pipeline_c.stage3_gsplat import load_sparse_points_txt
 
 
 def _solve_smallest_eigenvector_4x4(ata: list[list[float]]) -> list[float]:
@@ -300,6 +302,16 @@ def run_colmap_sparse(
         reference_cm=reference_cm,
         marker_id=marker_id,
     )
+    # Zero-card automatic metric scale when no ArUco marker is placed in the scene
+    if scale_meta.get("method") != "aruco_triangulation":
+        points3d_path = txt_dir / "points3D.txt"
+        if points3d_path.exists():
+            try:
+                pts_xyz, _ = load_sparse_points_txt(points3d_path)
+                scale_meta = recover_zero_card_metric_scale(images_dir, cameras, poses, pts_xyz)
+            except Exception as exc:
+                scale_meta["zero_card_error"] = str(exc)
+
     (work_dir / "scale.json").write_text(json.dumps(scale_meta, indent=2), encoding="utf-8")
     return model_dir
 
