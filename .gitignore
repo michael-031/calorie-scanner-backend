@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Local data & scan artifacts
+data/
+runs/
+*.mp4
+*.mov
+*.ply
+*.db
+
+# Environment variables
+.env
+
+# IDE
+.idea/
+*.swp
