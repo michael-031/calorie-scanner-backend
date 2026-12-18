@@ -46,9 +46,9 @@ def test_stage4_recovers_rectangular_block_volume_with_table_and_outliers(tmp_pa
     cm_per_unit = 10.0
     points_cm: list[tuple[float, float, float]] = []
 
-    # Dense table plane at z = 0 (-12..12 cm)
-    for ix in range(-12, 13):
-        for iy in range(-12, 13):
+    # Dense table plane at z = 0 (-14..14 cm -> 841 pts, unambiguously larger than food top)
+    for ix in range(-14, 15):
+        for iy in range(-14, 15):
             points_cm.append((float(ix), float(iy), 0.0))
 
     # Top surface of 6x6x4 cm food block (0..6 cm in x,y at height z=4 cm, 0.25 cm spacing)
