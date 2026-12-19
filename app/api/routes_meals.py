@@ -1,4 +1,4 @@
-"""Daily calorie deficit tracker API endpoints (SQLite-backed)."""
+"""Daily calorie deficit tracker API endpoints (SQLite WAL-backed)."""
 
 from __future__ import annotations
 
@@ -28,9 +28,10 @@ router = APIRouter(prefix="/api/v1/meals", tags=["Calorie Deficit Log"])
 @router.get("/today", response_model=DailySummary)
 async def read_daily_summary(
     date: Optional[str] = Query(default=None, description="Optional YYYY-MM-DD override"),
+    local_date: Optional[str] = Query(default=None, description="Client local YYYY-MM-DD (fixes UTC+8 rollover)"),
 ) -> DailySummary:
     with trace_stage("db_daily_summary"):
-        return get_daily_summary(target_date=date)
+        return get_daily_summary(target_date=date, local_date=local_date)
 
 
 @router.post("", response_model=MealLogEntry, status_code=201)

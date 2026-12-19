@@ -1,4 +1,4 @@
-"""Pipeline C Orchestrator — subprocess-isolated stages with traces, logs, and metrics."""
+"""Pipeline C Orchestrator — Parallel DAG, Engine A TSDF, 3-Tier Scale & Ephemeral Cleanup."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Optional
 
 from app.config import settings
 from app.observability.tracing import get_trace_id, trace_stage
+from app.pipeline_c.worker import maybe_evict_models
 from app.schemas import (
     DigitalTwinPreview,
     DimensionsCm,
@@ -29,6 +30,15 @@ from app.services.density import (
 )
 from app.services.gemini_vision import GeminiFoodPrediction, analyze_food_with_gemini
 from app.services.job_store import update_job_stage
+from app.services.storage import ephemeral_job_dir, save_eval_sample
+
+_CALIBRATED_METHODS = frozenset({
+    "aruco_triangulation",
+    "id1_card",
+    "plate_rim_anchor",
+    "metric_depth_ai",
+    "plate_depth_fusion",
+})
 
 
 def _generate_dry_run_twin_points(
@@ -64,11 +74,9 @@ def _generate_dry_run_twin_points(
             ])
 
     faces: list[list[int]] = []
-    # Top cap fan around apex vertex 0
     for j in range(segs):
         jn = (j + 1) % segs
         faces.append([0, 1 + jn, 1 + j])
-    # Quad strips between rings
     for i in range(rings - 1):
         base0 = 1 + i * segs
         base1 = 1 + (i + 1) * segs
@@ -109,6 +117,52 @@ def _looks_like_white_rice_rgb(points: list[list[float]]) -> bool:
     return mr >= 165.0 and mg >= 165.0 and mb >= 145.0 and spread <= 38.0
 
 
+def apply_gemini_sanity_guard(
+    volume_cm3: float,
+    scale_method: str,
+    gemini_pred: Optional[GeminiFoodPrediction],
+    effective_density: float,
+) -> tuple[float, bool, str, Optional[str]]:
+    """Enforce non-overwrite 3-tier metric scale hierarchy (fixes circular Gemini overwrite bug).
+
+    Returns: `(final_volume_cm3, scale_calibrated, effective_scale_method, sanity_warning)`.
+    Calibrated Tier 1 & Tier 2 3D geometry is NEVER silently overwritten by Gemini's 2D guess.
+    """
+    if scale_method in _CALIBRATED_METHODS:
+        warning: Optional[str] = None
+        if gemini_pred is not None and volume_cm3 > 0 and effective_density > 0:
+            vlm_vol = max(gemini_pred.estimated_weight_g / effective_density, 5.0)
+            ratio = volume_cm3 / vlm_vol
+            if ratio > 2.2 or ratio < 0.45:
+                warning = (
+                    f"Scale sanity warning: 3D volume ({volume_cm3:.1f} cm³) differs from "
+                    f"visual VLM estimate ({vlm_vol:.1f} cm³) by {ratio:.2f}×. Please verify portion."
+                )
+        return volume_cm3, True, scale_method, warning
+
+    # Only when 3D scale is genuinely uncalibrated (no ArUco, card, plate, or depth AI):
+    if gemini_pred is not None and effective_density > 0:
+        target_vol = max(gemini_pred.estimated_weight_g / effective_density, 5.0)
+        return round(target_vol, 1), False, "gemini_visual_fallback", (
+            "No metric scale anchor available; volume anchored to visual VLM prior."
+        )
+
+    return volume_cm3, False, scale_method, None
+
+
+def _select_3d_engine(requested: Optional[str]) -> str:
+    choice = (requested or settings.default_3d_engine or "auto").strip().lower()
+    if choice in ("tsdf", "gsplat"):
+        return choice
+    # Auto defaults to Engine A (Apache-2.0 DAv2-Small + Open3D TSDF) when Open3D+transformers available
+    try:
+        import open3d  # type: ignore  # noqa: F401
+        import transformers  # type: ignore  # noqa: F401
+        return "tsdf"
+    except ImportError:
+        return "gsplat"
+
+
 async def run_3dgs_pipeline_job(
     job_id: str,
     video_path: Path,
@@ -117,313 +171,341 @@ async def run_3dgs_pipeline_job(
     dry_run: Optional[bool] = None,
     trace_id: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
+    plate_diameter_cm: Optional[float] = None,
+    container_type: str = "plate",
+    engine: Optional[str] = None,
 ) -> NutritionEstimate:
     use_dry_run = settings.dry_run_mode if dry_run is None else dry_run
     tid = trace_id or get_trace_id()
     spans: list[TraceSpan] = []
 
-    run_dir = settings.runs_dir / job_id
-    frames_dir = run_dir / "frames"
-    colmap_dir = run_dir / "colmap"
-    ply_path = run_dir / "splat.ply"
-    volume_json = run_dir / "volume.json"
+    with ephemeral_job_dir(job_id) as run_dir:
+        frames_dir = run_dir / "frames"
+        colmap_dir = run_dir / "colmap"
+        cloud_path = run_dir / "cloud.npz"
+        ply_fallback = run_dir / "splat.ply"
+        volume_json = run_dir / "volume.json"
 
-    try:
-        # Stage 1: Frame extraction (30 frames @ 720p max)
-        update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.EXTRACT_FRAMES, progress_pct=15, spans=spans)
-        with trace_stage("extract_frames", job_id=job_id, trace_id=tid, spans_out=spans):
-            if use_dry_run:
-                await asyncio.sleep(0.05)
-            else:
-                await asyncio.to_thread(
-                    _run_module_subprocess,
-                    "app.pipeline_c.stage1_frames",
-                    [
-                        "--video",
-                        str(video_path),
-                        "--out-dir",
-                        str(frames_dir),
-                        "--max-frames",
-                        str(settings.max_frames),
-                        "--max-height",
-                        str(settings.max_frame_height),
-                    ],
-                )
+        try:
+            # Stage 1: Frame extraction (blur-filtered <=30 frames @ 720p max)
+            update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.EXTRACT_FRAMES, progress_pct=15, spans=spans)
+            with trace_stage("extract_frames", job_id=job_id, trace_id=tid, spans_out=spans):
+                if use_dry_run:
+                    await asyncio.sleep(0.01)
+                else:
+                    await asyncio.to_thread(
+                        _run_module_subprocess,
+                        "app.pipeline_c.stage1_frames",
+                        [
+                            "--video",
+                            str(video_path),
+                            "--out-dir",
+                            str(frames_dir),
+                            "--max-frames",
+                            str(settings.max_frames),
+                            "--max-height",
+                            str(settings.max_frame_height),
+                        ],
+                    )
 
-        # Stage 1b: Auto-identify the food in the video using Gemini Vision on the middle frame
-        gemini_pred: Optional[GeminiFoodPrediction] = None
-        effective_gemini_key = settings.gemini_api_key.strip() or (gemini_api_key or "").strip()
-        if not use_dry_run and effective_gemini_key:
-            extracted = sorted(frames_dir.glob("frame_*.jpg"))
-            if extracted:
+            # Stage 2 + Stage 1b in PARALLEL: COLMAP poses + 3-tier scale || Gemini Vision food ID
+            update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.COLMAP_POSES, progress_pct=40, spans=spans)
+            gemini_pred: Optional[GeminiFoodPrediction] = None
+            effective_gemini_key = settings.gemini_api_key.strip() or (gemini_api_key or "").strip()
+
+            async def _run_gemini_task() -> Optional[GeminiFoodPrediction]:
+                if use_dry_run or not effective_gemini_key:
+                    return None
+                extracted = sorted(frames_dir.glob("frame_*.jpg"))
+                if not extracted:
+                    return None
                 mid_frame = extracted[len(extracted) // 2]
                 try:
                     with trace_stage("gemini_video_food_id", job_id=job_id, trace_id=tid, spans_out=spans):
-                        gemini_pred = await analyze_food_with_gemini(
+                        return await analyze_food_with_gemini(
                             mid_frame,
                             food_hint=food_label,
                             api_key=effective_gemini_key,
                         )
                 except Exception:
-                    gemini_pred = None
+                    return None
 
-        resolved_label = (
-            gemini_pred.food_label
-            if gemini_pred is not None
-            else ((food_label or "").strip() or "mixed meal")
-        )
+            async def _run_stage2_task() -> None:
+                with trace_stage("colmap_poses", job_id=job_id, trace_id=tid, spans_out=spans):
+                    if use_dry_run:
+                        await asyncio.sleep(0.01)
+                    else:
+                        s2_args = [
+                            "--images-dir",
+                            str(frames_dir),
+                            "--work-dir",
+                            str(colmap_dir),
+                            "--max-features",
+                            str(settings.colmap_max_features),
+                            "--reference-cm",
+                            str(reference_cm),
+                        ]
+                        if plate_diameter_cm and plate_diameter_cm > 5.0:
+                            s2_args.extend(["--plate-diameter-cm", str(plate_diameter_cm)])
+                        await asyncio.to_thread(
+                            _run_module_subprocess,
+                            "app.pipeline_c.stage2_poses",
+                            s2_args,
+                        )
 
-        # Stage 2: COLMAP sparse pose + reference scale recovery
-        update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.COLMAP_POSES, progress_pct=40, spans=spans)
-        with trace_stage("colmap_poses", job_id=job_id, trace_id=tid, spans_out=spans):
-            if use_dry_run:
-                await asyncio.sleep(0.05)
-            else:
-                await asyncio.to_thread(
-                    _run_module_subprocess,
-                    "app.pipeline_c.stage2_poses",
-                    [
-                        "--images-dir",
-                        str(frames_dir),
-                        "--work-dir",
-                        str(colmap_dir),
-                        "--max-features",
-                        str(settings.colmap_max_features),
-                        "--reference-cm",
-                        str(reference_cm),
-                    ],
+            _, gemini_pred = await asyncio.gather(_run_stage2_task(), _run_gemini_task())
+
+            resolved_label = (
+                gemini_pred.food_label
+                if gemini_pred is not None
+                else ((food_label or "").strip() or "mixed meal")
+            )
+            eff_container = (
+                gemini_pred.container_type
+                if (gemini_pred is not None and gemini_pred.container_type and container_type == "plate")
+                else container_type
+            )
+
+            # Stage 3: Engine A (Pose + DAv2-Small + TSDF, default) or Engine B (optional visual gsplat)
+            update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.TRAIN_GSPLAT, progress_pct=70, spans=spans)
+            active_engine = _select_3d_engine(engine)
+            stage3_out = cloud_path
+            with trace_stage("train_gsplat", job_id=job_id, trace_id=tid, spans_out=spans):
+                if use_dry_run:
+                    await asyncio.sleep(0.01)
+                elif active_engine == "tsdf":
+                    await asyncio.to_thread(
+                        _run_module_subprocess,
+                        "app.pipeline_c.tsdf_engine",
+                        [
+                            "--images-dir",
+                            str(frames_dir),
+                            "--colmap-dir",
+                            str(colmap_dir),
+                            "--scale-json",
+                            str(colmap_dir / "scale.json"),
+                            "--out-npz",
+                            str(cloud_path),
+                        ],
+                    )
+                else:
+                    stage3_out = ply_fallback
+                    await asyncio.to_thread(
+                        _run_module_subprocess,
+                        "app.pipeline_c.stage3_gsplat",
+                        [
+                            "--images-dir",
+                            str(frames_dir),
+                            "--colmap-dir",
+                            str(colmap_dir),
+                            "--out-ply",
+                            str(ply_fallback),
+                            "--iterations",
+                            str(settings.gsplat_iterations),
+                            "--max-gaussians",
+                            str(settings.max_gaussians),
+                        ],
+                    )
+                maybe_evict_models()
+
+            # Stage 4: Vectorized Multi-Cluster 3D Segmentation & Volume estimation (cm^3)
+            update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.SEGMENT_AND_VOLUME, progress_pct=88, spans=spans)
+            ref = get_food_reference(resolved_label)
+            known_whole_food = _is_known_whole_food(resolved_label)
+            effective_density = (
+                ref.density_g_per_cm3
+                if known_whole_food
+                else (
+                    gemini_pred.density_g_per_cm3
+                    if (gemini_pred is not None and gemini_pred.density_g_per_cm3)
+                    else ref.density_g_per_cm3
                 )
+            )
+            scale_calibrated = False
+            scale_method = "dry_run" if use_dry_run else "uncalibrated"
+            preview_points: list[list[float]] = []
+            twin_mesh: Optional[TwinMesh] = None
+            low_conf_container = eff_container == "bowl"
 
-        # Stage 3: Lightweight gsplat 3DGS reconstruction (6 GB VRAM cap)
-        update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.TRAIN_GSPLAT, progress_pct=70, spans=spans)
-        with trace_stage("train_gsplat", job_id=job_id, trace_id=tid, spans_out=spans):
-            if use_dry_run:
-                await asyncio.sleep(0.05)
-            else:
-                await asyncio.to_thread(
-                    _run_module_subprocess,
-                    "app.pipeline_c.stage3_gsplat",
-                    [
+            with trace_stage("segment_and_volume", job_id=job_id, trace_id=tid, spans_out=spans):
+                if use_dry_run:
+                    await asyncio.sleep(0.01)
+                    volume_cm3 = round(ref.default_serving_g / effective_density, 1)
+                    if eff_container == "bowl":
+                        volume_cm3 = round(volume_cm3 * 0.78, 1)
+                    dimensions_cm, preview_points, twin_mesh = _generate_dry_run_twin_points(volume_cm3)
+                    note = (
+                        "Dry-run mode active — simulated 3D digital twin using local reference density. "
+                        "Set DRY_RUN_MODE=false on Colab Pro / GPU host for live reconstruction."
+                    )
+                else:
+                    stage4_args = [
+                        "--ply",
+                        str(stage3_out),
+                        "--scale-json",
+                        str(colmap_dir / "scale.json"),
+                        "--out-json",
+                        str(volume_json),
                         "--images-dir",
                         str(frames_dir),
                         "--colmap-dir",
                         str(colmap_dir),
-                        "--out-ply",
-                        str(ply_path),
-                        "--iterations",
-                        str(settings.gsplat_iterations),
-                        "--max-gaussians",
-                        str(settings.max_gaussians),
-                    ],
-                )
-
-        # Stage 4: 3D Segmentation & Volume estimation (cm^3)
-        update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.SEGMENT_AND_VOLUME, progress_pct=88, spans=spans)
-        ref = get_food_reference(resolved_label)
-        known_whole_food = _is_known_whole_food(resolved_label)
-        effective_density = (
-            ref.density_g_per_cm3
-            if known_whole_food
-            else (
-                gemini_pred.density_g_per_cm3
-                if (gemini_pred is not None and gemini_pred.density_g_per_cm3)
-                else ref.density_g_per_cm3
-            )
-        )
-        scale_calibrated = False
-        scale_method = "dry_run" if use_dry_run else "uncalibrated"
-        preview_points: list[list[float]] = []
-        twin_mesh: Optional[TwinMesh] = None
-        with trace_stage("segment_and_volume", job_id=job_id, trace_id=tid, spans_out=spans):
-            if use_dry_run:
-                await asyncio.sleep(0.05)
-                volume_cm3 = round(ref.default_serving_g / effective_density, 1)
-                dimensions_cm, preview_points, twin_mesh = _generate_dry_run_twin_points(volume_cm3)
-                note = (
-                    "Dry-run mode active — simulated 3DGS digital twin using local reference density. "
-                    "Set DRY_RUN_MODE=false on Colab Pro for live 3DGS."
-                )
-            else:
-                stage4_args = [
-                    "--ply",
-                    str(ply_path),
-                    "--scale-json",
-                    str(colmap_dir / "scale.json"),
-                    "--out-json",
-                    str(volume_json),
-                    "--images-dir",
-                    str(frames_dir),
-                    "--colmap-dir",
-                    str(colmap_dir),
-                ]
-                if gemini_pred is not None and gemini_pred.food_box_2d:
-                    food_box_path = run_dir / "food_box.json"
-                    food_box_path.write_text(
-                        json.dumps({"food_box_2d": gemini_pred.food_box_2d}),
-                        encoding="utf-8",
-                    )
-                    stage4_args.extend(["--food-box-json", str(food_box_path)])
-
-                await asyncio.to_thread(
-                    _run_module_subprocess,
-                    "app.pipeline_c.stage4_volume",
-                    stage4_args,
-                )
-                vol_data = json.loads(volume_json.read_text(encoding="utf-8"))
-                volume_cm3 = float(vol_data["volume_cm3"])
-                raw_dims = vol_data.get("dimensions_cm") or {"length_cm": 0.0, "width_cm": 0.0, "height_cm": 0.0}
-                dimensions_cm = DimensionsCm(**raw_dims)
-                preview_points = vol_data.get("preview_points") or []
-                raw_mesh = vol_data.get("mesh") or {"vertices": [], "faces": []}
-                twin_mesh = TwinMesh(
-                    vertices=raw_mesh.get("vertices") or [],
-                    faces=raw_mesh.get("faces") or [],
-                )
-                scale_file = colmap_dir / "scale.json"
-                if scale_file.exists():
-                    scale_method = json.loads(scale_file.read_text(encoding="utf-8")).get("method", "uncalibrated")
-
-                # Offline white-rice RGB fallback if no Gemini key and no explicit label was passed
-                if gemini_pred is None and not (food_label or "").strip() and _looks_like_white_rice_rgb(preview_points):
-                    resolved_label = "cooked rice"
-                    ref = get_food_reference(resolved_label)
-                    known_whole_food = True
-                    effective_density = ref.density_g_per_cm3
-
-                def _rescale_twin_geometry(lin_scale: float) -> None:
-                    nonlocal dimensions_cm, preview_points, twin_mesh
-                    dimensions_cm = DimensionsCm(
-                        length_cm=round(dimensions_cm.length_cm * lin_scale, 1),
-                        width_cm=round(dimensions_cm.width_cm * lin_scale, 1),
-                        height_cm=round(dimensions_cm.height_cm * lin_scale, 1),
-                    )
-                    preview_points = [
-                        [round(p[0] * lin_scale, 2), round(p[1] * lin_scale, 2), round(p[2] * lin_scale, 2), p[3], p[4], p[5]]
-                        for p in preview_points
+                        "--container-type",
+                        eff_container,
                     ]
-                    if twin_mesh is not None:
-                        twin_mesh = TwinMesh(
-                            vertices=[
-                                [round(v[0] * lin_scale, 3), round(v[1] * lin_scale, 3), round(v[2] * lin_scale, 3), v[3], v[4], v[5]]
-                                for v in twin_mesh.vertices
-                            ],
-                            faces=twin_mesh.faces,
+                    if gemini_pred is not None and gemini_pred.food_box_2d:
+                        food_box_path = run_dir / "food_box.json"
+                        food_box_path.write_text(
+                            json.dumps({"food_box_2d": gemini_pred.food_box_2d}),
+                            encoding="utf-8",
+                        )
+                        stage4_args.extend(["--food-box-json", str(food_box_path)])
+
+                    await asyncio.to_thread(
+                        _run_module_subprocess,
+                        "app.pipeline_c.stage4_volume",
+                        stage4_args,
+                    )
+                    vol_data = json.loads(volume_json.read_text(encoding="utf-8"))
+                    volume_cm3 = float(vol_data["volume_cm3"])
+                    low_conf_container = bool(vol_data.get("low_confidence_container", eff_container == "bowl"))
+                    raw_dims = vol_data.get("dimensions_cm") or {"length_cm": 0.0, "width_cm": 0.0, "height_cm": 0.0}
+                    dimensions_cm = DimensionsCm(**raw_dims)
+                    preview_points = vol_data.get("preview_points") or []
+                    raw_mesh = vol_data.get("mesh") or {"vertices": [], "faces": []}
+                    twin_mesh = TwinMesh(
+                        vertices=raw_mesh.get("vertices") or [],
+                        faces=raw_mesh.get("faces") or [],
+                    )
+                    scale_file = colmap_dir / "scale.json"
+                    if scale_file.exists():
+                        scale_method = json.loads(scale_file.read_text(encoding="utf-8")).get("method", "uncalibrated")
+
+                    if gemini_pred is None and not (food_label or "").strip() and _looks_like_white_rice_rgb(preview_points):
+                        resolved_label = "cooked rice"
+                        ref = get_food_reference(resolved_label)
+                        known_whole_food = True
+                        effective_density = ref.density_g_per_cm3
+
+                    # Non-overwrite 3-tier scale guard (Gemini NEVER overwrites calibrated 3D volume!)
+                    orig_vol = volume_cm3
+                    volume_cm3, scale_calibrated, scale_method, sanity_warning = apply_gemini_sanity_guard(
+                        volume_cm3, scale_method, gemini_pred, effective_density
+                    )
+                    if orig_vol > 0 and volume_cm3 != orig_vol:
+                        lin_scale = (volume_cm3 / orig_vol) ** (1.0 / 3.0)
+                        dimensions_cm = DimensionsCm(
+                            length_cm=round(dimensions_cm.length_cm * lin_scale, 1),
+                            width_cm=round(dimensions_cm.width_cm * lin_scale, 1),
+                            height_cm=round(dimensions_cm.height_cm * lin_scale, 1),
                         )
 
-                if scale_method == "aruco_triangulation":
-                    scale_calibrated = True
-                    note = f"3DGS reconstructed ({settings.max_frames} frames @ {settings.max_frame_height}p, ArUco calibrated {reference_cm} cm)."
-                elif gemini_pred is not None and volume_cm3 > 0:
-                    target_vol = max(gemini_pred.estimated_weight_g / effective_density, 5.0)
-                    if scale_method == "metric_depth_ai":
-                        ratio = volume_cm3 / target_vol
-                        if 0.45 <= ratio <= 2.2:
-                            # Agreeing Metric Depth + Gemini Vision: geometric log-fusion favoring 3DGS
-                            fused_vol = (volume_cm3 ** 0.65) * (target_vol ** 0.35)
-                        else:
-                            # Metric depth outlier: clamp smoothly around Gemini visual portion prior
-                            fused_vol = max(
-                                0.55 * target_vol,
-                                min(1.55 * target_vol, (volume_cm3 ** 0.25) * (target_vol ** 0.75)),
-                            )
-                        scale_method = "hybrid_depth_gemini"
-                    else:
-                        fused_vol = target_vol
-                        scale_method = "gemini_visual_scale"
+                    note_parts = [f"3D engine: {active_engine} ({scale_method})."]
+                    if sanity_warning:
+                        note_parts.append(sanity_warning)
+                    if low_conf_container:
+                        note_parts.append("Bowl detected: select bowl-size preset for best accuracy.")
+                    if gemini_pred is not None and gemini_pred.reasoning:
+                        note_parts.append(gemini_pred.reasoning)
+                    note = " ".join(note_parts)
 
-                    lin_scale = (fused_vol / volume_cm3) ** (1.0 / 3.0)
-                    volume_cm3 = round(fused_vol, 1)
-                    _rescale_twin_geometry(lin_scale)
-                    scale_calibrated = True
-                    note = (
-                        f"Auto-scaled 3DGS digital twin via Hybrid Metric Depth + Gemini Vision "
-                        f"({gemini_pred.reasoning})"
-                        if gemini_pred.reasoning
-                        else f"Auto-scaled 3DGS digital twin for '{resolved_label}' (zero reference card needed)."
-                    )
+            # Stage 5: Density x Volume -> Weight (g) -> Calories & Macros
+            update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.NUTRITION_LOOKUP, progress_pct=95, spans=spans)
+            with trace_stage("nutrition_lookup", job_id=job_id, trace_id=tid, spans_out=spans):
+                estimated_weight_g = round(volume_cm3 * effective_density, 1)
+                if gemini_pred is not None and known_whole_food:
+                    macros, _ = calculate_macros_from_weight(ref.label, estimated_weight_g)
+                    source = f"3D ({active_engine}) + Gemini Vision · USDA Grounded"
+                    display_label = ref.label
+                    confidence = gemini_pred.confidence
+                elif gemini_pred is not None:
+                    usda_override = {
+                        "calories": (gemini_pred.calories_kcal / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
+                        "protein": (gemini_pred.protein_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
+                        "carbs": (gemini_pred.carbs_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
+                        "fat": (gemini_pred.fat_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
+                        "fiber": (gemini_pred.fiber_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
+                    }
+                    macros, _ = calculate_macros_from_weight(resolved_label, estimated_weight_g, usda_override=usda_override)
+                    source = f"3D ({active_engine}) + Gemini Vision ({settings.gemini_model})"
+                    display_label = gemini_pred.food_label
+                    confidence = gemini_pred.confidence
                 else:
-                    # Pure zero-key geometric path (Metric Depth AI or Camera Distance Prior):
-                    # enforce physical single-plate portion sanity bounds (<= 25 cm length, <= 650 cm^3)
-                    scale_calibrated = scale_method == "metric_depth_ai"
-                    if volume_cm3 > 650.0 or dimensions_cm.length_cm > 25.0:
-                        vol_cap_scale = (450.0 / volume_cm3) ** (1.0 / 3.0) if volume_cm3 > 650.0 else 1.0
-                        len_cap_scale = (18.0 / dimensions_cm.length_cm) if dimensions_cm.length_cm > 25.0 else 1.0
-                        lin_scale = min(vol_cap_scale, len_cap_scale)
-                        volume_cm3 = round(volume_cm3 * (lin_scale ** 3), 1)
-                        _rescale_twin_geometry(lin_scale)
-                        scale_method = f"{scale_method}_clamped"
-                    note = (
-                        f"Zero-card 3DGS ({scale_method}). Add GEMINI_API_KEY in Colab Secrets for "
-                        f"automatic food identification & Hybrid Depth+AI portion fusion."
-                    )
+                    usda = None if use_dry_run else await fetch_usda_per_100g(ref.label)
+                    macros, source = calculate_macros_from_weight(ref.label, estimated_weight_g, usda_override=usda)
+                    display_label = ref.label
+                    confidence = 0.91 if not use_dry_run else 0.85
 
-        # Stage 5: Density x Volume -> Weight (g) -> Calories & Macros
-        update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.NUTRITION_LOOKUP, progress_pct=95, spans=spans)
-        with trace_stage("nutrition_lookup", job_id=job_id, trace_id=tid, spans_out=spans):
-            estimated_weight_g = round(volume_cm3 * effective_density, 1)
-            if gemini_pred is not None and known_whole_food:
-                # Use verified USDA density & macros per 100g for known staples (e.g. Cooked White Rice)
-                macros, _ = calculate_macros_from_weight(ref.label, estimated_weight_g)
-                source = f"3DGS + Gemini Vision ({settings.gemini_model}) · USDA Verified"
-                display_label = ref.label
-                confidence = gemini_pred.confidence
-            elif gemini_pred is not None:
-                usda_override = {
-                    "calories": (gemini_pred.calories_kcal / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
-                    "protein": (gemini_pred.protein_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
-                    "carbs": (gemini_pred.carbs_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
-                    "fat": (gemini_pred.fat_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
-                    "fiber": (gemini_pred.fiber_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
-                }
-                macros, _ = calculate_macros_from_weight(resolved_label, estimated_weight_g, usda_override=usda_override)
-                source = f"3DGS + Gemini Vision ({settings.gemini_model})"
-                display_label = gemini_pred.food_label
-                confidence = gemini_pred.confidence
-            else:
-                usda = None if use_dry_run else await fetch_usda_per_100g(ref.label)
-                macros, source = calculate_macros_from_weight(ref.label, estimated_weight_g, usda_override=usda)
-                display_label = ref.label
-                confidence = 0.91 if not use_dry_run else 0.85
+            digital_twin = DigitalTwinPreview(
+                dimensions_cm=dimensions_cm,
+                volume_cm3=round(volume_cm3, 1),
+                estimated_weight_g=estimated_weight_g,
+                scale_calibrated=scale_calibrated,
+                scale_method=scale_method,
+                point_count=len(preview_points),
+                points=preview_points,
+                mesh=twin_mesh,
+            )
+            estimate = NutritionEstimate(
+                food_label=display_label,
+                confidence=confidence,
+                volume_cm3=round(volume_cm3, 1),
+                dimensions_cm=dimensions_cm,
+                density_g_per_cm3=effective_density,
+                estimated_weight_g=estimated_weight_g,
+                macros=macros,
+                source=source,
+                notes=note,
+                digital_twin=digital_twin,
+                container_type=eff_container,
+                low_confidence_container=low_conf_container,
+            )
 
-        digital_twin = DigitalTwinPreview(
-            dimensions_cm=dimensions_cm,
-            volume_cm3=round(volume_cm3, 1),
-            estimated_weight_g=estimated_weight_g,
-            scale_calibrated=scale_calibrated,
-            scale_method=scale_method,
-            point_count=len(preview_points),
-            points=preview_points,
-            mesh=twin_mesh,
-        )
-        estimate = NutritionEstimate(
-            food_label=display_label,
-            confidence=confidence,
-            volume_cm3=round(volume_cm3, 1),
-            dimensions_cm=dimensions_cm,
-            density_g_per_cm3=effective_density,
-            estimated_weight_g=estimated_weight_g,
-            macros=macros,
-            source=source,
-            notes=note,
-            digital_twin=digital_twin,
-        )
-        update_job_stage(
-            job_id,
-            status=JobStatus.COMPLETED,
-            stage=PipelineStage.DONE,
-            progress_pct=100,
-            result=estimate,
-            spans=spans,
-        )
-        return estimate
+            # Opt-in eval corpus sample (never stored when SAVE_EVAL_SAMPLES=false)
+            extracted_frames = sorted(frames_dir.glob("frame_*.jpg")) if frames_dir.exists() else []
+            save_eval_sample(
+                job_id,
+                metadata={
+                    "food_label": display_label,
+                    "volume_cm3": round(volume_cm3, 1),
+                    "estimated_weight_g": estimated_weight_g,
+                    "scale_method": scale_method,
+                    "container_type": eff_container,
+                },
+                media_paths=extracted_frames[:4],
+            )
 
-    except Exception as exc:
-        update_job_stage(
-            job_id,
-            status=JobStatus.FAILED,
-            stage=PipelineStage.DONE,
-            progress_pct=100,
-            error=str(exc),
-            spans=spans,
-        )
-        raise
+            update_job_stage(
+                job_id,
+                status=JobStatus.COMPLETED,
+                stage=PipelineStage.DONE,
+                progress_pct=100,
+                result=estimate,
+                spans=spans,
+            )
+            return estimate
+
+        except Exception as exc:
+            update_job_stage(
+                job_id,
+                status=JobStatus.FAILED,
+                stage=PipelineStage.DONE,
+                progress_pct=100,
+                error=str(exc),
+                spans=spans,
+            )
+            raise
+        finally:
+            # Always delete temporary uploaded video files once pipeline finishes unless debug flag is enabled;
+            # never delete caller-owned CLI videos outside `.tmp_*` scratch dirs (e.g. `data/sample_apple.mp4`).
+            if not settings.keep_debug_artifacts and video_path.exists() and video_path.parent.name.startswith(".tmp_"):
+                try:
+                    video_path.unlink()
+                except OSError:
+                    pass
+                # Clean empty temp upload parent dir
+                try:
+                    if video_path.parent != settings.runs_dir and not any(video_path.parent.iterdir()):
+                        video_path.parent.rmdir()
+                except OSError:
+                    pass

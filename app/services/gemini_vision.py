@@ -1,22 +1,22 @@
-"""Lightweight Gemini Vision REST client (via httpx) for Fast Mode food & portion recognition."""
+"""Lightweight Gemini Vision REST client with image downscaling & multi-item support."""
 
 from __future__ import annotations
 
 import base64
+import io
 import json
 import mimetypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-import httpx
-
 from app.config import settings
+from app.services.http_client import get_http_client
 
 GEMINI_FOOD_PROMPT = """You are a clinical nutritionist and computer-vision portion estimator.
-Analyze the food in this photo and return ONLY valid JSON with this exact schema:
+Analyze ALL edible food items in this photo and return ONLY valid JSON with this exact schema:
 {
-  "food_label": "short specific food name (e.g. Cooked White Rice, Grilled Chicken Breast)",
+  "food_label": "short meal summary (e.g. Grilled Chicken Breast with Rice)",
   "estimated_weight_g": 240.0,
   "density_g_per_cm3": 0.85,
   "confidence": 0.90,
@@ -26,15 +26,50 @@ Analyze the food in this photo and return ONLY valid JSON with this exact schema
   "fat_g": 0.7,
   "fiber_g": 1.0,
   "food_box_2d": [220, 240, 780, 760],
-  "reasoning": "one concise sentence explaining the visual portion estimate (e.g. ~1.5 cups cooked rice on a dinner plate)"
+  "container_type": "plate",
+  "reasoning": "one concise sentence explaining visible scale cues (plate rim, utensils, hand, grain size)",
+  "items": [
+    {
+      "food_label": "specific food name",
+      "estimated_weight_g": 240.0,
+      "density_g_per_cm3": 0.85,
+      "confidence": 0.90,
+      "calories_kcal": 312.0,
+      "protein_g": 6.5,
+      "carbs_g": 67.7,
+      "fat_g": 0.7,
+      "fiber_g": 1.0,
+      "food_box_2d": [220, 240, 780, 760],
+      "state": "cooked",
+      "container_type": "plate"
+    }
+  ]
 }
 Rules:
 - Use realistic cooked/edible portion weights in grams based on visual cues (grain size, plate rim, bowl, utensils, hand).
-- `food_box_2d` is [ymin, xmin, ymax, xmax] normalized 0..1000 tightly enclosing ONLY the edible food (exclude the outer plate rim and table background).
+- `food_box_2d` is [ymin, xmin, ymax, xmax] normalized 0..1000 tightly enclosing ONLY the edible food (exclude plate rim and table background).
+- `container_type` is one of: "plate", "bowl", "cup", "standalone".
 - `density_g_per_cm3` is typical bulk density of the food (e.g. cooked rice ~0.85, meat ~1.05, fruit ~0.85-0.95, bread ~0.35).
+- List every distinct item on a mixed plate inside `items`; top-level totals should equal the sum of `items`.
 - If the user provided a food hint, use it to disambiguate ingredients, but rely on the image for portion size.
 - All numeric fields must be non-negative numbers.
 """
+
+
+@dataclass(frozen=True)
+class GeminiFoodItem:
+    food_label: str
+    estimated_weight_g: float
+    confidence: float
+    calories_kcal: float
+    protein_g: float
+    carbs_g: float
+    fat_g: float
+    fiber_g: float
+    density_g_per_cm3: Optional[float] = None
+    food_box_2d: Optional[list[float]] = None
+    state: Optional[str] = None
+    container_type: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -50,11 +85,91 @@ class GeminiFoodPrediction:
     reasoning: str
     density_g_per_cm3: Optional[float] = None
     food_box_2d: Optional[list[float]] = None
+    container_type: Optional[str] = None
+    items: list[GeminiFoodItem] = field(default_factory=list)
 
 
 def _guess_mime_type(image_path: Path) -> str:
     mime, _ = mimetypes.guess_type(str(image_path))
     return mime if (mime and mime.startswith("image/")) else "image/jpeg"
+
+
+def preprocess_image_for_vlm(
+    image_path: Path,
+    *,
+    max_dim: int = 640,
+    quality: int = 78,
+    clahe: bool = False,
+) -> tuple[bytes, str]:
+    """Downscale image to `max_dim` WebP/JPEG before base64 encoding (~30x smaller payloads).
+
+    Falls back gracefully to raw bytes when Pillow/OpenCV are not installed.
+    """
+    try:
+        from PIL import Image, ImageOps  # type: ignore
+
+        with Image.open(image_path) as img:
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            w, h = img.size
+            if max(w, h) > max_dim:
+                scale = max_dim / float(max(w, h))
+                img = img.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.LANCZOS)
+
+            if clahe:
+                try:
+                    import cv2  # type: ignore
+                    import numpy as np  # type: ignore
+
+                    arr = np.asarray(img)
+                    lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB)
+                    l_ch, a_ch, b_ch = cv2.split(lab)
+                    enh = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+                    l_ch = enh.apply(l_ch)
+                    merged = cv2.cvtColor(cv2.merge((l_ch, a_ch, b_ch)), cv2.COLOR_LAB2RGB)
+                    img = Image.fromarray(merged)
+                except Exception:
+                    pass
+
+            buf = io.BytesIO()
+            try:
+                img.save(buf, format="WEBP", quality=quality, method=4)
+                return buf.getvalue(), "image/webp"
+            except Exception:
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=quality, optimize=True)
+                return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return image_path.read_bytes(), _guess_mime_type(image_path)
+
+
+def _parse_density(raw_density) -> Optional[float]:
+    if raw_density is None:
+        return None
+    try:
+        d_val = float(raw_density)
+        if 0.15 <= d_val <= 1.6:
+            return round(d_val, 3)
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _parse_box_2d(raw_box) -> Optional[list[float]]:
+    if isinstance(raw_box, list) and len(raw_box) == 4:
+        try:
+            b_vals = [max(0.0, min(1000.0, float(v))) for v in raw_box]
+            if b_vals[2] > b_vals[0] + 20 and b_vals[3] > b_vals[1] + 20:
+                return b_vals
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _parse_container(val) -> Optional[str]:
+    if not val:
+        return None
+    cleaned = str(val).strip().lower()
+    return cleaned if cleaned in ("plate", "bowl", "cup", "standalone") else None
 
 
 def _parse_gemini_json(raw_text: str) -> GeminiFoodPrediction:
@@ -68,25 +183,30 @@ def _parse_gemini_json(raw_text: str) -> GeminiFoodPrediction:
     weight_g = max(float(data.get("estimated_weight_g", 150.0)), 1.0)
     confidence = max(0.0, min(1.0, float(data.get("confidence", 0.8))))
 
-    raw_density = data.get("density_g_per_cm3")
-    density: Optional[float] = None
-    if raw_density is not None:
-        try:
-            d_val = float(raw_density)
-            if 0.15 <= d_val <= 1.6:
-                density = round(d_val, 3)
-        except (TypeError, ValueError):
-            density = None
-
-    raw_box = data.get("food_box_2d")
-    food_box: Optional[list[float]] = None
-    if isinstance(raw_box, list) and len(raw_box) == 4:
-        try:
-            b_vals = [max(0.0, min(1000.0, float(v))) for v in raw_box]
-            if b_vals[2] > b_vals[0] + 20 and b_vals[3] > b_vals[1] + 20:
-                food_box = b_vals
-        except (TypeError, ValueError):
-            food_box = None
+    parsed_items: list[GeminiFoodItem] = []
+    raw_items = data.get("items")
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            iw = max(float(entry.get("estimated_weight_g", 0.0) or 0.0), 1.0)
+            ic = max(0.0, min(1.0, float(entry.get("confidence", confidence))))
+            parsed_items.append(
+                GeminiFoodItem(
+                    food_label=str(entry.get("food_label") or "Food Item").strip(),
+                    estimated_weight_g=round(iw, 1),
+                    confidence=round(ic, 2),
+                    calories_kcal=max(0.0, round(float(entry.get("calories_kcal", 0.0) or 0.0), 1)),
+                    protein_g=max(0.0, round(float(entry.get("protein_g", 0.0) or 0.0), 1)),
+                    carbs_g=max(0.0, round(float(entry.get("carbs_g", 0.0) or 0.0), 1)),
+                    fat_g=max(0.0, round(float(entry.get("fat_g", 0.0) or 0.0), 1)),
+                    fiber_g=max(0.0, round(float(entry.get("fiber_g", 0.0) or 0.0), 1)),
+                    density_g_per_cm3=_parse_density(entry.get("density_g_per_cm3")),
+                    food_box_2d=_parse_box_2d(entry.get("food_box_2d")),
+                    state=str(entry.get("state")).strip().lower() if entry.get("state") else None,
+                    container_type=_parse_container(entry.get("container_type")),
+                )
+            )
 
     return GeminiFoodPrediction(
         food_label=str(data.get("food_label") or "Plated Meal").strip(),
@@ -98,8 +218,10 @@ def _parse_gemini_json(raw_text: str) -> GeminiFoodPrediction:
         fat_g=max(0.0, round(float(data.get("fat_g", 0.0)), 1)),
         fiber_g=max(0.0, round(float(data.get("fiber_g", 0.0)), 1)),
         reasoning=str(data.get("reasoning") or "").strip(),
-        density_g_per_cm3=density,
-        food_box_2d=food_box,
+        density_g_per_cm3=_parse_density(data.get("density_g_per_cm3")),
+        food_box_2d=_parse_box_2d(data.get("food_box_2d")),
+        container_type=_parse_container(data.get("container_type")),
+        items=parsed_items,
     )
 
 
@@ -111,14 +233,14 @@ async def analyze_food_with_gemini(
     model: Optional[str] = None,
     timeout_s: float = 20.0,
 ) -> GeminiFoodPrediction:
-    """Send a single meal photo to Gemini Vision and return structured food + macro estimates."""
+    """Send a downscaled meal photo to Gemini Vision via pooled HTTP client."""
     key = (api_key or "").strip() or settings.gemini_api_key.strip()
     if not key:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
 
     model_name = (model or settings.gemini_model).strip()
-    image_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
-    mime_type = _guess_mime_type(image_path)
+    image_bytes, mime_type = preprocess_image_for_vlm(image_path, max_dim=640, quality=78)
+    image_b64 = base64.b64encode(image_bytes).decode("ascii")
 
     prompt = GEMINI_FOOD_PROMPT
     if food_hint and food_hint.strip():
@@ -140,11 +262,11 @@ async def analyze_food_with_gemini(
         },
     }
 
-    async with httpx.AsyncClient(timeout=timeout_s) as client:
-        resp = await client.post(url, params={"key": key}, json=payload)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Gemini API error ({resp.status_code}): {resp.text[:300]}")
-        body = resp.json()
+    client = get_http_client()
+    resp = await client.post(url, params={"key": key}, json=payload, timeout=timeout_s)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Gemini API error ({resp.status_code}): {resp.text[:300]}")
+    body = resp.json()
 
     candidates = body.get("candidates") or []
     if not candidates:

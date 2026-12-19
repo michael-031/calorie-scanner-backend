@@ -1,30 +1,57 @@
-"""FastAPI entrypoint for Pipeline C (Whole Foods & 3DGS Volume)."""
+"""FastAPI entrypoint for Calorie & Nutrition Scanner API (v0.3 — OPT v1.2)."""
 
 from __future__ import annotations
 
 import importlib.util
 import shutil
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.api.routes_barcode import router as barcode_router
 from app.api.routes_label import router as label_router
 from app.api.routes_meals import router as meals_router
-from app.api.routes_scan import router as scan_router
+from app.api.routes_scan import calibration_router, router as scan_router
 from app.config import settings
 from app.observability.metrics import metrics
 from app.observability.middleware import ObservabilityMiddleware
+from app.pipeline_c.worker import shutdown_worker
 from app.schemas import HealthResponse
+from app.services.http_client import close_http_client
 from app.services.meal_log import init_db
+from app.services.storage import sweep_stale_scratch
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    sweep_stale_scratch()
+    yield
+    await close_http_client()
+    shutdown_worker()
+
 
 app = FastAPI(
     title="Calorie & Nutrition Scanner API — Pipeline C",
-    version="0.2.0",
-    description="Whole Foods & Plated Meals AI Recognition + 3DGS Volume + Daily Calorie Deficit Log",
+    version="0.3.0",
+    description="Whole Foods & Plated Meals AI Recognition + 3D Volume + Daily Calorie Deficit Log",
+    lifespan=lifespan,
 )
 
 app.add_middleware(ObservabilityMiddleware)
+
+# Optional per-device token authentication when API_AUTH_TOKEN is configured (Phase 3 security)
+@app.middleware("http")
+async def api_token_guard(request: Request, call_next):
+    expected = settings.api_auth_token.strip()
+    if expected and request.url.path.startswith("/api/"):
+        supplied = request.headers.get("X-API-Token", "").strip()
+        if supplied != expected:
+            return JSONResponse(status_code=401, content={"detail": "Invalid or missing X-API-Token."})
+    return await call_next(request)
+
 
 # Permissive CORS for local Wi-Fi prototyping (laptop <-> Huawei Nova 9)
 app.add_middleware(
@@ -38,6 +65,7 @@ app.add_middleware(
 
 init_db()
 app.include_router(scan_router)
+app.include_router(calibration_router)
 app.include_router(meals_router)
 app.include_router(barcode_router)
 app.include_router(label_router)
@@ -60,15 +88,18 @@ async def health_check() -> HealthResponse:
         dry_run_mode=settings.dry_run_mode,
         hardware_profile=(
             f"max {settings.max_frames} frames @ {settings.max_frame_height}p | "
-            f"{settings.gsplat_iterations} iters | <= {settings.max_gaussians:,} Gaussians"
+            f"engine={settings.default_3d_engine} | {settings.gsplat_iterations} iters | <= {settings.max_gaussians:,} Gaussians"
         ),
         capabilities={
             "gemini_vision": bool(settings.gemini_api_key.strip()),
             "ffmpeg": shutil.which("ffmpeg") is not None,
             "colmap": shutil.which("colmap") is not None,
+            "pycolmap": _has_module("pycolmap"),
             "torch": _has_module("torch"),
             "gsplat": _has_module("gsplat"),
             "open3d": _has_module("open3d"),
+            "numpy": _has_module("numpy"),
+            "rapidocr": _has_module("rapidocr_onnxruntime"),
             "ultralytics": _has_module("ultralytics"),
         },
     )

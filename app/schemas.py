@@ -58,6 +58,20 @@ class DigitalTwinPreview(BaseModel):
     points: list[list[float]] = Field(default_factory=list)
     # Watertight true-color 3D surface mesh for solid Digital Twin rendering
     mesh: Optional[TwinMesh] = None
+    # Opt-in zlib-quantized binary mesh (`?mesh_format=bin`)
+    mesh_bin: Optional[str] = None
+
+
+class FoodItemEstimate(BaseModel):
+    food_label: str
+    estimated_weight_g: float
+    volume_cm3: Optional[float] = None
+    density_g_per_cm3: Optional[float] = None
+    macros: MacroBreakdown
+    state: Optional[str] = None
+    container_type: Optional[str] = None
+    source: str = ""
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
 
 
 class NutritionEstimate(BaseModel):
@@ -71,6 +85,10 @@ class NutritionEstimate(BaseModel):
     source: str
     notes: Optional[str] = None
     digital_twin: Optional[DigitalTwinPreview] = None
+    items: Optional[list[FoodItemEstimate]] = None
+    atwater_warning: Optional[str] = None
+    container_type: Optional[str] = None
+    low_confidence_container: bool = False
 
 
 class TraceSpan(BaseModel):
@@ -115,7 +133,8 @@ class MealLogCreate(BaseModel):
     fiber_g: float = Field(default=0.0, ge=0)
     scan_mode: str = Field(default="fast")
     job_id: Optional[str] = None
-    logged_date: Optional[str] = Field(default=None, description="YYYY-MM-DD (defaults to today UTC)")
+    logged_date: Optional[str] = Field(default=None, description="YYYY-MM-DD client local date")
+    local_date: Optional[str] = Field(default=None, description="Alias for client YYYY-MM-DD local date")
 
 
 class MealLogEntry(BaseModel):
@@ -189,3 +208,37 @@ class LabelScanResponse(BaseModel):
     parsed_label: NutritionLabelData
     servings_consumed: float = 1.0
     estimate: NutritionEstimate
+
+
+class CalibrationFeedbackCreate(BaseModel):
+    job_id: Optional[str] = None
+    food_label: str = Field(min_length=1, max_length=120)
+    scale_method: str = Field(default="unknown", max_length=64)
+    estimated_weight_g: float = Field(gt=0)
+    actual_weight_g: Optional[float] = Field(default=None, gt=0)
+    estimated_length_cm: Optional[float] = Field(default=None, ge=0)
+    actual_length_cm: Optional[float] = Field(default=None, gt=0)
+    container_type: Optional[str] = Field(default=None, max_length=32)
+
+
+class CalibrationFeedbackEntry(BaseModel):
+    id: int
+    job_id: Optional[str] = None
+    food_label: str
+    scale_method: str
+    estimated_weight_g: float
+    actual_weight_g: Optional[float] = None
+    estimated_length_cm: Optional[float] = None
+    actual_length_cm: Optional[float] = None
+    weight_error_pct: Optional[float] = None
+    length_error_pct: Optional[float] = None
+    container_type: Optional[str] = None
+    created_at: str
+
+
+class CalibrationStats(BaseModel):
+    sample_count: int
+    weight_mape_pct: Optional[float] = None
+    length_mape_pct: Optional[float] = None
+    mean_weight_bias_pct: Optional[float] = None
+    by_scale_method: dict[str, dict[str, float]] = Field(default_factory=dict)

@@ -1,4 +1,6 @@
 from pathlib import Path
+from typing import Optional
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,18 +17,34 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8000
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    api_auth_token: str = ""  # Optional shared/device token enforced when non-empty
 
     # Paths
     base_dir: Path = Path(__file__).resolve().parent.parent
     runs_dir: Path = base_dir / "runs"
     db_path: Path = base_dir / "data" / "calscan.db"
+    scratch_dir: Optional[Path] = None
 
-    # Pipeline C hardware limits
+    # Storage lifecycle (OPT-01)
+    keep_debug_artifacts: bool = False
+    save_eval_samples: bool = False
+    scratch_ttl_minutes: int = 15
+    max_upload_mb: int = 35
+
+    # Cache TTLs (OPT-03 / OPT-06)
+    barcode_cache_ttl_days: int = 30
+    usda_cache_ttl_days: int = 30
+
+    # Pipeline C hardware limits & engine choices
     max_frames: int = 30
     max_frame_height: int = 720
-    gsplat_iterations: int = 2500
+    gsplat_iterations: int = 800  # Accelerated visualization-only Engine B default
     max_gaussians: int = 200_000
     colmap_max_features: int = 2048
+    default_3d_engine: str = "auto"  # auto | tsdf | gsplat
+    worker_mode: str = "inline"  # inline | process
+    enable_cloud_sam: bool = False
+    min_free_ram_gb: float = 2.5
 
     # External APIs (Fast Mode AI + Nutrition)
     gemini_api_key: str = ""

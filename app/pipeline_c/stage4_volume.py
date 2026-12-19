@@ -117,15 +117,40 @@ def remove_dominant_plane_ransac(
     return pos, best_plane
 
 
-def cluster_points_dbscan(
+def load_point_cloud_with_rgb(path: Path) -> tuple[list[Point3D], list[tuple[int, int, int]]]:
+    """Load point cloud from binary `.npz` (fast path) or legacy ASCII `.ply`."""
+    if path.suffix.lower() == ".npz":
+        import numpy as np  # type: ignore
+
+        data = np.load(str(path))
+        xyz = np.asarray(data["xyz"], dtype=np.float64)
+        if "rgb" in data:
+            rgb_arr = np.asarray(data["rgb"])
+            if rgb_arr.dtype != np.uint8 and rgb_arr.max(initial=0) <= 1.0:
+                rgb_arr = np.clip(np.round(rgb_arr * 255.0), 0, 255).astype(np.uint8)
+            else:
+                rgb_arr = np.clip(rgb_arr, 0, 255).astype(np.uint8)
+        else:
+            rgb_arr = np.full((len(xyz), 3), (220, 210, 190), dtype=np.uint8)
+        pts = [tuple(p) for p in xyz.tolist()]
+        cols = [(int(c[0]), int(c[1]), int(c[2])) for c in rgb_arr.tolist()]
+        return pts, cols
+    return read_ascii_ply_points_with_rgb(path)
+
+
+def cluster_points_dbscan_multi(
     points: list[Point3D],
     *,
     eps_cm: float = 1.2,
     min_points: int = 8,
-) -> list[Point3D]:
-    """Spatial-hash DBSCAN to isolate the dominant food cluster and strip floating noise."""
+    max_plate_radius_cm: float = 18.0,
+) -> list[list[Point3D]]:
+    """Spatial-hash DBSCAN returning ALL foreground food clusters within `max_plate_radius_cm`.
+
+    Fixes the single-cluster bug where secondary food items on mixed plates were dropped.
+    """
     if len(points) < min_points:
-        return points
+        return [points] if points else []
 
     cell_size = max(eps_cm, 0.1)
     eps2 = eps_cm * eps_cm
@@ -176,14 +201,63 @@ def cluster_points_dbscan(
         cluster_id += 1
 
     if cluster_id == 0:
-        return points
+        return [points]
 
-    counts: dict[int, int] = {}
-    for lbl in labels:
+    clusters: dict[int, list[Point3D]] = {}
+    for i, lbl in enumerate(labels):
         if lbl >= 0:
-            counts[lbl] = counts.get(lbl, 0) + 1
-    best_cluster = max(counts, key=lambda k: counts[k])
-    return [points[i] for i, lbl in enumerate(labels) if lbl == best_cluster]
+            clusters.setdefault(lbl, []).append(points[i])
+
+    # Compute foreground plate center via median across ALL clustered points
+    all_clustered = [p for c in clusters.values() for p in c]
+    xs = sorted(p[0] for p in all_clustered)
+    ys = sorted(p[1] for p in all_clustered)
+    zs = sorted(p[2] for p in all_clustered)
+    mid = len(all_clustered) // 2
+    cx_med, cy_med, cz_med = xs[mid], ys[mid], zs[mid]
+
+    # Pick dominant foreground cluster as anchor, then keep other clusters within max_plate_radius_cm
+    best_lbl = max(
+        clusters.keys(),
+        key=lambda lbl: len(clusters[lbl])
+        / (
+            1.0
+            + 0.15
+            * math.sqrt(
+                (sum(p[0] for p in clusters[lbl]) / len(clusters[lbl]) - cx_med) ** 2
+                + (sum(p[1] for p in clusters[lbl]) / len(clusters[lbl]) - cy_med) ** 2
+                + (sum(p[2] for p in clusters[lbl]) / len(clusters[lbl]) - cz_med) ** 2
+            )
+        ),
+    )
+    anchor = clusters[best_lbl]
+    ax = sum(p[0] for p in anchor) / len(anchor)
+    ay = sum(p[1] for p in anchor) / len(anchor)
+    az = sum(p[2] for p in anchor) / len(anchor)
+
+    kept: list[list[Point3D]] = [anchor]
+    for lbl, c_pts in clusters.items():
+        if lbl == best_lbl:
+            continue
+        mx = sum(p[0] for p in c_pts) / len(c_pts)
+        my = sum(p[1] for p in c_pts) / len(c_pts)
+        mz = sum(p[2] for p in c_pts) / len(c_pts)
+        if math.sqrt((mx - ax) ** 2 + (my - ay) ** 2 + (mz - az) ** 2) <= max_plate_radius_cm:
+            kept.append(c_pts)
+    return kept
+
+
+def cluster_points_dbscan(
+    points: list[Point3D],
+    *,
+    eps_cm: float = 1.2,
+    min_points: int = 8,
+) -> list[Point3D]:
+    """Spatial-hash DBSCAN to isolate the dominant food cluster and strip floating noise."""
+    clusters = cluster_points_dbscan_multi(points, eps_cm=eps_cm, min_points=min_points)
+    if not clusters:
+        return points
+    return max(clusters, key=len)
 
 
 def _fill_interior_4way_gaps(
@@ -195,9 +269,9 @@ def _fill_interior_4way_gaps(
 ) -> None:
     """Fill hollow interior gaps (e.g. textureless white rice center) enclosed across >=3 of 4 axes.
 
-    Checks the 4 opposing compass axes (E-W, N-S, NE-SW, NW-SE). Requiring >=3 of 4 opposing pairs
-    to hit occupied food cells within `max_span` fills smooth white-rice cavities even when one edge
-    is sparse, while never filling outside convex shapes or inside concave bays (e.g. curved banana).
+    Uses linear interpolation between opposing boundary hits (averaged across matching axes)
+    simultaneously from the occupancy snapshot so smooth rice domes recover accurate height
+    without ring-inward bias, while never filling concave bays (e.g. curved banana).
     """
     nu = len(occ)
     nv = len(occ[0]) if nu else 0
@@ -209,64 +283,82 @@ def _fill_interior_4way_gaps(
         (1, -1, diag_span, 1.4142),
     )
 
-    for _pass in range(2):
-        to_fill: list[tuple[int, int, float, Optional[tuple[float, float, float]]]] = []
-        for iu in range(1, nu - 1):
-            for iv in range(1, nv - 1):
-                if occ[iu][iv]:
+    to_fill: list[tuple[int, int, float, Optional[tuple[float, float, float]]]] = []
+    for iu in range(1, nu - 1):
+        for iv in range(1, nv - 1):
+            if occ[iu][iv]:
+                continue
+
+            axis_heights: list[float] = []
+            axis_rgbs: list[tuple[float, float, float]] = []
+            for du, dv, span_lim, step_len in axis_specs:
+                pos_hit: Optional[tuple[float, int, int]] = None
+                for step in range(1, span_lim + 1):
+                    nx_i, ny_i = iu + step * du, iv + step * dv
+                    if not (0 <= nx_i < nu and 0 <= ny_i < nv):
+                        break
+                    if occ[nx_i][ny_i]:
+                        pos_hit = (step * step_len, nx_i, ny_i)
+                        break
+                if pos_hit is None:
                     continue
 
-                anchors: list[tuple[float, int, int]] = []
-                matched_axes = 0
-                for du, dv, span_lim, step_len in axis_specs:
-                    pos_hit: Optional[tuple[float, int, int]] = None
-                    for step in range(1, span_lim + 1):
-                        nx_i, ny_i = iu + step * du, iv + step * dv
-                        if not (0 <= nx_i < nu and 0 <= ny_i < nv):
-                            break
-                        if occ[nx_i][ny_i]:
-                            pos_hit = (step * step_len, nx_i, ny_i)
-                            break
-                    if pos_hit is None:
-                        continue
-
-                    neg_hit: Optional[tuple[float, int, int]] = None
-                    for step in range(1, span_lim + 1):
-                        nx_i, ny_i = iu - step * du, iv - step * dv
-                        if not (0 <= nx_i < nu and 0 <= ny_i < nv):
-                            break
-                        if occ[nx_i][ny_i]:
-                            neg_hit = (step * step_len, nx_i, ny_i)
-                            break
-                    if neg_hit is None:
-                        continue
-
-                    matched_axes += 1
-                    anchors.append(pos_hit)
-                    anchors.append(neg_hit)
-
-                if matched_axes < 3:
+                neg_hit: Optional[tuple[float, int, int]] = None
+                for step in range(1, span_lim + 1):
+                    nx_i, ny_i = iu - step * du, iv - step * dv
+                    if not (0 <= nx_i < nu and 0 <= ny_i < nv):
+                        break
+                    if occ[nx_i][ny_i]:
+                        neg_hit = (step * step_len, nx_i, ny_i)
+                        break
+                if neg_hit is None:
                     continue
 
-                w_sum = sum(1.0 / dist for dist, _, _ in anchors)
-                h_interp = sum((1.0 / dist) * grid_h[ax][ay] for dist, ax, ay in anchors) / w_sum
-
-                rgb_interp: Optional[tuple[float, float, float]] = None
+                dp, px, py = pos_hit
+                dn, qx, qy = neg_hit
+                denom = dp + dn
+                wp = dn / denom
+                wn = dp / denom
+                axis_heights.append(wp * grid_h[px][py] + wn * grid_h[qx][qy])
                 if grid_rgb is not None:
-                    rgb_interp = (
-                        sum((1.0 / dist) * grid_rgb[ax][ay][0] for dist, ax, ay in anchors) / w_sum,
-                        sum((1.0 / dist) * grid_rgb[ax][ay][1] for dist, ax, ay in anchors) / w_sum,
-                        sum((1.0 / dist) * grid_rgb[ax][ay][2] for dist, ax, ay in anchors) / w_sum,
-                    )
-                to_fill.append((iu, iv, h_interp, rgb_interp))
+                    axis_rgbs.append((
+                        wp * grid_rgb[px][py][0] + wn * grid_rgb[qx][qy][0],
+                        wp * grid_rgb[px][py][1] + wn * grid_rgb[qx][qy][1],
+                        wp * grid_rgb[px][py][2] + wn * grid_rgb[qx][qy][2],
+                    ))
 
-        if not to_fill:
-            break
-        for iu, iv, h_val, rgb_val in to_fill:
-            occ[iu][iv] = True
-            grid_h[iu][iv] = h_val
-            if grid_rgb is not None and rgb_val is not None:
-                grid_rgb[iu][iv] = rgb_val
+            if len(axis_heights) < 3:
+                continue
+
+            # Weighted blend slightly favoring the highest enclosed axis (captures central dome ridge)
+            h_mean = sum(axis_heights) / len(axis_heights)
+            h_max = max(axis_heights)
+            h_interp = 0.65 * h_mean + 0.35 * h_max
+
+            rgb_interp: Optional[tuple[float, float, float]] = None
+            if grid_rgb is not None and axis_rgbs:
+                n_r = len(axis_rgbs)
+                rgb_interp = (
+                    sum(c[0] for c in axis_rgbs) / n_r,
+                    sum(c[1] for c in axis_rgbs) / n_r,
+                    sum(c[2] for c in axis_rgbs) / n_r,
+                )
+            to_fill.append((iu, iv, h_interp, rgb_interp))
+
+    for iu, iv, h_val, rgb_val in to_fill:
+        occ[iu][iv] = True
+        grid_h[iu][iv] = h_val
+        if grid_rgb is not None and rgb_val is not None:
+            grid_rgb[iu][iv] = rgb_val
+
+
+def _robust_p92(values: list[float]) -> float:
+    """Unified p92 height estimator: rejects single floating outliers while matching mesh surface."""
+    if len(values) == 1:
+        return values[0]
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, int(0.92 * (len(ordered) - 1)))
+    return ordered[idx]
 
 
 def compute_surface_column_volume_cm3(
@@ -274,6 +366,7 @@ def compute_surface_column_volume_cm3(
     plane: tuple[float, float, float, float],
     *,
     voxel_size_cm: float = 0.4,
+    height_percentile: float = 0.92,
 ) -> float:
     """Integrate solid volume (cm^3) between the gap-filled food surface and supporting plate plane."""
     if len(food_points) < 4:
@@ -291,7 +384,7 @@ def compute_surface_column_volume_cm3(
     vy = nz * ux - nx * uz
     vz = nx * uy - ny * ux
 
-    cell_max_height: dict[tuple[int, int], float] = {}
+    cell_heights: dict[tuple[int, int], list[float]] = {}
     for x, y, z in food_points:
         h = nx * x + ny * y + nz * z + d
         if h <= 0.0:
@@ -299,15 +392,22 @@ def compute_surface_column_volume_cm3(
         u = x * ux + y * uy + z * uz
         v = x * vx + y * vy + z * vz
         key = (int(math.floor(u / voxel_size_cm)), int(math.floor(v / voxel_size_cm)))
-        prev = cell_max_height.get(key, 0.0)
-        if h > prev:
-            cell_max_height[key] = h
+        cell_heights.setdefault(key, []).append(h)
 
-    if not cell_max_height:
+    if not cell_heights:
         return 0.0
 
-    ks_u = [k[0] for k in cell_max_height]
-    ks_v = [k[1] for k in cell_max_height]
+    cell_h: dict[tuple[int, int], float] = {}
+    for key, hs in cell_heights.items():
+        if len(hs) == 1:
+            cell_h[key] = hs[0]
+        else:
+            ordered = sorted(hs)
+            idx = min(len(ordered) - 1, int(height_percentile * (len(ordered) - 1)))
+            cell_h[key] = ordered[idx]
+
+    ks_u = [k[0] for k in cell_h]
+    ks_v = [k[1] for k in cell_h]
     min_ku, max_ku = min(ks_u), max(ks_u)
     min_kv, max_kv = min(ks_v), max(ks_v)
     nu = (max_ku - min_ku) + 3
@@ -316,7 +416,7 @@ def compute_surface_column_volume_cm3(
     if nu <= 140 and nv <= 140:
         occ = [[False] * nv for _ in range(nu)]
         grid_h = [[0.0] * nv for _ in range(nu)]
-        for (ku, kv), h_val in cell_max_height.items():
+        for (ku, kv), h_val in cell_h.items():
             iu = (ku - min_ku) + 1
             iv = (kv - min_kv) + 1
             occ[iu][iv] = True
@@ -326,7 +426,7 @@ def compute_surface_column_volume_cm3(
         _fill_interior_4way_gaps(occ, grid_h, max_span=max_span_cells)
         total_h = sum(grid_h[iu][iv] for iu in range(nu) for iv in range(nv) if occ[iu][iv])
     else:
-        total_h = sum(cell_max_height.values())
+        total_h = sum(cell_h.values())
 
     cell_area = voxel_size_cm * voxel_size_cm
     return round(total_h * cell_area, 2)
@@ -383,10 +483,9 @@ def build_food_surface_mesh(
         for iv in range(1, nv - 1):
             hs = buckets_h[iu][iv]
             if hs:
-                hs_sorted = sorted(hs)
-                p85 = hs_sorted[min(len(hs_sorted) - 1, int(0.85 * len(hs_sorted)))]
+                p92 = _robust_p92(hs)
                 occ[iu][iv] = True
-                grid_h[iu][iv] = p85
+                grid_h[iu][iv] = p92
                 rgbs = buckets_rgb[iu][iv]
                 n_c = len(rgbs)
                 grid_rgb[iu][iv] = (
@@ -655,12 +754,13 @@ def estimate_volume_cm3(
     images_dir: Optional[Path] = None,
     colmap_dir: Optional[Path] = None,
     food_box_2d: Optional[list[float]] = None,
+    container_type: str = "plate",
 ) -> dict:
-    """Segment food from table/plate via RANSAC + 2D->3D Food Masking + DBSCAN and compute volume."""
+    """Segment food from table/plate via RANSAC + 2D->3D Food Masking + multi-cluster DBSCAN."""
     scale_meta = json.loads(scale_json.read_text(encoding="utf-8"))
     cm_per_unit = float(scale_meta.get("cm_per_colmap_unit", 10.0))
 
-    raw_points, raw_colors = read_ascii_ply_points_with_rgb(ply_path)
+    raw_points, raw_colors = load_point_cloud_with_rgb(ply_path)
     if len(raw_points) < 20:
         raise RuntimeError(f"Point cloud too sparse for volume estimation ({len(raw_points)} pts).")
 
@@ -671,8 +771,12 @@ def estimate_volume_cm3(
     color_by_pt: dict[Point3D, tuple[int, int, int]] = dict(zip(scaled_pts, raw_colors))
     food_colors: list[tuple[int, int, int]] = []
 
+    container = (container_type or "plate").strip().lower()
+    low_confidence_container = container == "bowl"
+    cluster_count = 1
+
     # Prefer Open3D for large point clouds when available; fall back to pure-Python RANSAC+DBSCAN
-    method = "ransac_dbscan_column_voxel"
+    method = "ransac_multicluster_p92_voxel"
     convex_hull_cm3: Optional[float] = None
     try:
         import numpy as np
@@ -688,8 +792,6 @@ def estimate_volume_cm3(
         pcd.colors = o3d.utility.Vector3dVector(np.asarray(raw_colors, dtype=np.float64) / 255.0)
         pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
 
-        # Fit supporting plate/table plane on central foreground 80% points so distant background
-        # bowls/dishes in frame corners cannot tilt the RANSAC plane through the food mound
         clean_pts = np.asarray(pcd.points)
         clean_cols = np.asarray(pcd.colors)
         med_center = np.median(clean_pts, axis=0)
@@ -699,19 +801,19 @@ def estimate_volume_cm3(
         plane_fit_pcd = pcd.select_by_index(central_idx) if len(central_idx) >= 20 else pcd
 
         plane_model, _ = plane_fit_pcd.segment_plane(
-            distance_threshold=0.4, ransac_n=3, num_iterations=1500
+            distance_threshold=0.25, ransac_n=3, num_iterations=1500
         )
 
-        # Orient plane normal toward food points above the plate
         a, b, c, d_val = [float(v) for v in plane_model]
         signed_all = clean_pts[:, 0] * a + clean_pts[:, 1] * b + clean_pts[:, 2] * c + d_val
-        non_plane_mask = np.abs(signed_all) > 0.4
+        non_plane_mask = np.abs(signed_all) > 0.25
         if int(np.sum(non_plane_mask)) >= 10:
             if float(np.mean(signed_all[non_plane_mask])) < 0:
                 a, b, c, d_val = -a, -b, -c, -d_val
                 signed_all = -signed_all
 
-        above_mask = signed_all > 0.35
+        # Lower threshold (0.18 cm) preserves thin flat foods (steak, eggs, pancakes)
+        above_mask = signed_all > 0.18
         if int(np.sum(above_mask)) >= 10:
             pts_np = clean_pts[above_mask]
             cols_np = clean_cols[above_mask]
@@ -724,7 +826,6 @@ def estimate_volume_cm3(
             (int(c[0]), int(c[1]), int(c[2]))
             for c in np.clip(np.round(cols_np * 255.0), 0, 255).astype(int).tolist()
         ]
-        # 2D -> 3D Multi-view food space carving strips plate rim & room background before clustering
         cand_pts, cand_cols = run_multiview_food_carving(
             cand_pts,
             cand_cols,
@@ -738,7 +839,7 @@ def estimate_volume_cm3(
         food_pcd.points = o3d.utility.Vector3dVector(np.asarray(cand_pts, dtype=np.float64))
         food_pcd.colors = o3d.utility.Vector3dVector(np.asarray(cand_cols, dtype=np.float64) / 255.0)
 
-        # Center-weighted DBSCAN clustering prefers foreground food over distant kitchen furniture
+        # Multi-cluster foreground retention: keep all food items within 18 cm of anchor cluster
         labels = np.array(food_pcd.cluster_dbscan(eps=1.2, min_points=12, print_progress=False))
         valid_labels = np.unique(labels[labels >= 0])
         all_pts = np.asarray(food_pcd.points)
@@ -747,14 +848,23 @@ def estimate_volume_cm3(
             scene_center = np.median(all_pts, axis=0)
             best_lbl = int(valid_labels[0])
             best_score = -1.0
+            centroids: dict[int, np.ndarray] = {}
             for lbl in valid_labels:
                 c_pts = all_pts[labels == lbl]
-                dist = float(np.linalg.norm(np.mean(c_pts, axis=0) - scene_center))
+                cent = np.mean(c_pts, axis=0)
+                centroids[int(lbl)] = cent
+                dist = float(np.linalg.norm(cent - scene_center))
                 score = float(len(c_pts)) / (1.0 + 0.15 * dist)
                 if score > best_score:
                     best_score = score
                     best_lbl = int(lbl)
-            sel = labels == best_lbl
+            anchor_c = centroids[best_lbl]
+            keep_labels = [
+                lbl for lbl in valid_labels
+                if float(np.linalg.norm(centroids[int(lbl)] - anchor_c)) <= 18.0
+            ]
+            cluster_count = len(keep_labels)
+            sel = np.isin(labels, keep_labels)
             food_pts = [tuple(p) for p in all_pts[sel].tolist()]
             food_colors = [(int(c[0]), int(c[1]), int(c[2])) for c in all_cols[sel].tolist()]
         else:
@@ -769,9 +879,9 @@ def estimate_volume_cm3(
         if len(food_pts) >= 4:
             hull = trimesh.Trimesh(vertices=np.asarray(food_pts)).convex_hull
             convex_hull_cm3 = round(float(abs(hull.volume)), 2)
-        method = "open3d_hybrid_carved_column_voxel"
+        method = "open3d_multicluster_p92_voxel"
     except ImportError:
-        above_plane, plane = remove_dominant_plane_ransac(scaled_pts, distance_threshold_cm=0.4)
+        above_plane, plane = remove_dominant_plane_ransac(scaled_pts, distance_threshold_cm=0.25)
         above_cols = [color_by_pt.get(p, (232, 222, 200)) for p in above_plane]
         carved_pts, _ = run_multiview_food_carving(
             above_plane,
@@ -781,12 +891,18 @@ def estimate_volume_cm3(
             colmap_dir=colmap_dir,
             food_box_2d=food_box_2d,
         )
-        food_pts = cluster_points_dbscan(carved_pts, eps_cm=1.2, min_points=8)
+        clusters = cluster_points_dbscan_multi(carved_pts, eps_cm=1.2, min_points=8, max_plate_radius_cm=18.0)
+        cluster_count = len(clusters)
+        food_pts = [p for c in clusters for p in c]
         food_colors = [color_by_pt.get(p, (232, 222, 200)) for p in food_pts]
         food_pts, food_colors = trim_plate_apron_points(food_pts, food_colors, plane)
         volume_cm3 = compute_surface_column_volume_cm3(
             food_pts, plane, voxel_size_cm=voxel_size_cm
         )
+
+    # Container awareness: subtract conservative hollow wall/base estimate for bowls
+    if container == "bowl" and volume_cm3 > 0:
+        volume_cm3 = round(volume_cm3 * 0.78, 2)
 
     dimensions_cm, preview_points, mesh = compute_dimensions_and_preview(
         food_pts, plane, food_colors=food_colors
@@ -798,6 +914,9 @@ def estimate_volume_cm3(
         "method": method,
         "food_point_count": int(len(food_pts)),
         "total_point_count": int(len(raw_points)),
+        "cluster_count": int(cluster_count),
+        "container_type": container,
+        "low_confidence_container": low_confidence_container,
         "cm_per_unit": cm_per_unit,
         "preview_points": preview_points,
         "mesh": mesh,
@@ -815,6 +934,7 @@ def main() -> None:
     parser.add_argument("--images-dir", type=Path, default=None)
     parser.add_argument("--colmap-dir", type=Path, default=None)
     parser.add_argument("--food-box-json", type=Path, default=None)
+    parser.add_argument("--container-type", type=str, default="plate")
     args = parser.parse_args()
 
     food_box_2d: Optional[list[float]] = None
@@ -831,6 +951,7 @@ def main() -> None:
         images_dir=args.images_dir,
         colmap_dir=args.colmap_dir,
         food_box_2d=food_box_2d,
+        container_type=args.container_type,
     )
     print(
         f"[Stage 4] Estimated volume: {res['volume_cm3']} cm^3 "

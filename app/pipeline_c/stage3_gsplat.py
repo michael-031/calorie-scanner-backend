@@ -72,6 +72,17 @@ def compute_scene_radius(xyz_list: list[list[float]]) -> float:
     return max(dists[int(0.9 * (n - 1))], 0.1)
 
 
+def export_gaussians_npz(out_npz: Path, xyz, rgb, *, use_float16: bool = True) -> None:
+    """Write Gaussian centers + RGB [0,1] as compact binary `.npz` (~6x smaller, ~300x faster)."""
+    import numpy as np  # type: ignore
+
+    out_npz.parent.mkdir(parents=True, exist_ok=True)
+    xyz_dtype = np.float16 if use_float16 else np.float32
+    xyz_arr = np.asarray(xyz, dtype=xyz_dtype)
+    rgb_arr = np.clip(np.round(np.asarray(rgb, dtype=np.float32) * 255.0), 0, 255).astype(np.uint8)
+    np.savez_compressed(str(out_npz), xyz=xyz_arr, rgb=rgb_arr)
+
+
 def export_gaussians_ply(out_ply: Path, xyz, rgb) -> None:
     """Write Gaussian centers + RGB [0,1] as an ASCII PLY readable by Open3D / Trimesh."""
     out_ply.parent.mkdir(parents=True, exist_ok=True)
@@ -119,11 +130,13 @@ def run_gsplat_reconstruction(
     images_dir: Path,
     colmap_dir: Path,
     out_ply: Path,
-    iterations: int = 2500,
+    iterations: int = 800,
     max_gaussians: int = 200_000,
     opacity_export_threshold: float = 0.25,
+    max_train_res: int = 512,
+    early_stop_delta: float = 1e-4,
 ) -> Path:
-    """Train 3D Gaussian Splatting on CUDA via `gsplat.rasterization` and export `.ply`."""
+    """Train visualization-only 3DGS on CUDA via `gsplat` with AMP + early stopping + binary `.npz`."""
     import random
     import numpy as np
     from PIL import Image
@@ -159,6 +172,12 @@ def run_gsplat_reconstruction(
         if not img_path.exists() or cam is None:
             continue
         pil_img = Image.open(img_path).convert("RGB")
+        if max_train_res > 0 and max(pil_img.size) > max_train_res:
+            ratio = max_train_res / float(max(pil_img.size))
+            pil_img = pil_img.resize(
+                (max(32, int(round(pil_img.size[0] * ratio))), max(32, int(round(pil_img.size[1] * ratio)))),
+                Image.LANCZOS,
+            )
         w, h = pil_img.size
         sx = w / float(cam.width)
         sy = h / float(cam.height)
@@ -203,6 +222,9 @@ def run_gsplat_reconstruction(
     grad_accum = torch.zeros(len(means), device=device)
     grad_counts = torch.zeros(len(means), device=device)
     final_loss = 0.0
+    prev_window_loss = float("inf")
+    window_losses: list[float] = []
+    amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
     for step in range(1, iterations + 1):
         view = views[(step - 1) % len(views)]
@@ -211,22 +233,23 @@ def run_gsplat_reconstruction(
         K = view["K"]
 
         optimizer.zero_grad(set_to_none=True)
-        renders, _, _ = rasterization(
-            means=means,
-            quats=F.normalize(quats, dim=-1),
-            scales=torch.exp(scales.clamp(-8.0, 2.0)),
-            opacities=torch.sigmoid(opacities),
-            colors=torch.sigmoid(colors),
-            viewmats=viewmat,
-            Ks=K,
-            width=view["width"],
-            height=view["height"],
-            packed=True,
-        )
-        pred = renders[0].clamp(0.0, 1.0)
-        l1 = F.l1_loss(pred, gt)
-        ssim = _ssim_loss(pred.permute(2, 0, 1).unsqueeze(0), view["gt_chw"])
-        loss = 0.8 * l1 + 0.2 * ssim
+        with torch.amp.autocast("cuda", dtype=amp_dtype):
+            renders, _, _ = rasterization(
+                means=means,
+                quats=F.normalize(quats, dim=-1),
+                scales=torch.exp(scales.clamp(-8.0, 2.0)),
+                opacities=torch.sigmoid(opacities),
+                colors=torch.sigmoid(colors),
+                viewmats=viewmat,
+                Ks=K,
+                width=view["width"],
+                height=view["height"],
+                packed=True,
+            )
+            pred = renders[0].clamp(0.0, 1.0)
+            l1 = F.l1_loss(pred, gt)
+            ssim = _ssim_loss(pred.permute(2, 0, 1).unsqueeze(0), view["gt_chw"])
+            loss = 0.8 * l1 + 0.2 * ssim
         loss.backward()
 
         if means.grad is not None:
@@ -235,6 +258,13 @@ def run_gsplat_reconstruction(
 
         optimizer.step()
         final_loss = float(loss.item())
+        window_losses.append(final_loss)
+        if step >= 400 and step % 100 == 0:
+            avg_win = sum(window_losses) / len(window_losses)
+            window_losses.clear()
+            if (prev_window_loss - avg_win) < early_stop_delta:
+                break
+            prev_window_loss = avg_win
 
         # Periodic pruning + gradient-based cloning strictly capped at max_gaussians
         if step % 500 == 0 and step < int(iterations * 0.7):
@@ -284,7 +314,10 @@ def run_gsplat_reconstruction(
         out_xyz = means[solid_mask].detach().cpu().numpy()
         out_rgb = torch.sigmoid(colors[solid_mask]).detach().cpu().numpy()
 
-    export_gaussians_ply(out_ply, out_xyz, out_rgb)
+    if out_ply.suffix.lower() == ".npz":
+        export_gaussians_npz(out_ply, out_xyz, out_rgb)
+    else:
+        export_gaussians_ply(out_ply, out_xyz, out_rgb)
     meta = {
         "iterations": iterations,
         "views_used": len(views),

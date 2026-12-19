@@ -1,18 +1,24 @@
-"""Pipeline B: Nutrition Facts label OCR + structured regex/VLM parsing."""
+"""Pipeline B: Tiered Nutrition Facts label OCR + upgraded regex + Atwater gate (OPT-07).
+
+Cascade:
+1. Tier 1 (Local CPU, $0): RapidOCR (if installed) -> upgraded regex parser.
+2. Tier 2 (Gate): Completeness check + Atwater energy equation (with v1.2 exemptions).
+3. Tier 3 (VLM fallback): Downscaled CLAHE 1024px WebP -> Gemini Vision via pooled client.
+"""
 
 from __future__ import annotations
 
 import base64
 import json
-import mimetypes
 import re
 from pathlib import Path
 from typing import Optional
 
-import httpx
-
 from app.config import settings
 from app.schemas import MacroBreakdown, NutritionEstimate, NutritionLabelData
+from app.services.gemini_vision import preprocess_image_for_vlm
+from app.services.http_client import get_http_client
+from app.services.nutrition_validation import validate_atwater
 
 LABEL_GEMINI_PROMPT = """You are a precise OCR & Nutrition Facts label parser.
 Read the Nutrition Facts / Nutrition Information panel in this photo and return ONLY valid JSON:
@@ -29,13 +35,31 @@ Read the Nutrition Facts / Nutrition Information panel in this photo and return 
 }
 Rules:
 - Extract values PER SERVING (not per 100g unless the label only gives per 100g, in which case set serving_weight_g to 100.0).
+- Convert kJ-only energy values to kcal (divide by 4.184).
 - If a nutrient is not listed, set it to 0.0.
 - All numeric fields must be non-negative numbers.
 """
 
+_RAPID_OCR_INSTANCE: Optional[object] = None
+
+
+def _normalize_ocr_text(raw_text: str) -> str:
+    """Normalize whitespace, European comma decimals, and common OCR digit confusions."""
+    text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[ \t]+", " ", text)
+    # European decimal comma between digits: "2,5 g" -> "2.5 g"
+    text = re.sub(r"(\d),(\d)", r"\1.\2", text)
+    # OCR digit confusions right after nutrient labels / before units: "O" -> "0", "l"/"I" -> "1"
+    def _fix_token(match: re.Match[str]) -> str:
+        num = match.group(1).replace("O", "0").replace("o", "0").replace("l", "1").replace("I", "1")
+        return f"{num}{match.group(2)}"
+
+    text = re.sub(r"(?<![A-Za-z])([0-9OoIl]+(?:\.[0-9OoIl]+)?)\s*(kcal|kj|g|mg|ml)\b", _fix_token, text, flags=re.IGNORECASE)
+    return text
+
 
 def _first_float(pattern: str, text: str) -> Optional[float]:
-    match = re.search(pattern, text, flags=re.IGNORECASE)
+    match = re.search(pattern, text, flags=re.IGNORECASE | re.DOTALL)
     if not match:
         return None
     try:
@@ -44,14 +68,69 @@ def _first_float(pattern: str, text: str) -> Optional[float]:
         return None
 
 
-def parse_nutrition_label_text(raw_text: str) -> NutritionLabelData:
-    """Parse US / Philippine / International Nutrition Facts text via regex rules."""
-    normalized = re.sub(r"[ \t]+", " ", raw_text)
+def _parse_energy_kcal(text: str) -> float:
+    """Extract kcal accurately, converting kJ-only values (`÷ 4.184`) and never reading kJ as kcal."""
+    # Dual unit: "500 kJ / 120 kcal" or "120 kcal / 500 kJ"
+    dual_kcal = _first_float(r"(?:energy|calories)[^0-9\n]{0,30}(?:\d+(?:\.\d+)?\s*kj\s*[/()]\s*)(\d+(?:\.\d+)?)\s*kcal", text)
+    if dual_kcal is not None:
+        return dual_kcal
 
-    # Serving size string + grams inside parentheses or direct g/ml
+    explicit_kcal = _first_float(r"(?:energy|calories)[^0-9\n]{0,20}(\d+(?:\.\d+)?)\s*kcal\b", text)
+    if explicit_kcal is not None:
+        return explicit_kcal
+
+    # Explicit kJ-only: "Energy 502 kJ" -> convert to kcal
+    kj_only = _first_float(r"(?:energy|calories)[^0-9\n]{0,20}(\d+(?:\.\d+)?)\s*kj\b", text)
+    if kj_only is not None:
+        return kj_only / 4.184
+
+    # US Nutrition Facts "Calories 230" (no unit, typically kcal)
+    plain_cal = _first_float(r"calories\s*[:\s]*(\d+(?:\.\d+)?)", text)
+    if plain_cal is not None:
+        return plain_cal
+
+    # Bare "Energy 140" fallback (only if not followed by kJ)
+    bare_energy = re.search(r"energy\s*[:\s]*(\d+(?:\.\d+)?)(?!\s*kj\b)", text, flags=re.IGNORECASE)
+    if bare_energy:
+        try:
+            return max(0.0, float(bare_energy.group(1)))
+        except ValueError:
+            pass
+    return 0.0
+
+
+def _pick_serving_column(text: str) -> str:
+    """For dual-column labels (e.g. Per Serving | Per 100g), keep the first value per row."""
+    if not re.search(r"per\s+serving", text, flags=re.IGNORECASE):
+        return text
+    if not re.search(r"per\s+(?:100\s*g|100\s*ml|container|pack)", text, flags=re.IGNORECASE):
+        return text
+
+    # Strip trailing second-column number on nutrient rows ("Protein 3g 10g" -> "Protein 3g")
+    cleaned_lines: list[str] = []
+    for line in text.splitlines():
+        if re.search(r"\b(calories|energy|fat|carb|fiber|fibre|protein)\b", line, flags=re.IGNORECASE):
+            # If the line has >=2 value+unit pairs (or >=2 kcal/kJ values), keep the first column
+            m = re.match(
+                r"^(.*?(?:\d+(?:\.\d+)?\s*(?:kcal|kj|g)\b|\bcalories\s+\d+(?:\.\d+)?))\s+\d+(?:\.\d+)?\s*(?:kcal|kj|g|%)?\b.*$",
+                line,
+                flags=re.IGNORECASE,
+            )
+            if m:
+                cleaned_lines.append(m.group(1))
+                continue
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
+
+
+def parse_nutrition_label_text(raw_text: str) -> NutritionLabelData:
+    """Parse US / Philippine / EU / International Nutrition Facts text via upgraded regex rules."""
+    normalized = _normalize_ocr_text(raw_text)
+    scoped = _pick_serving_column(normalized)
+
     serving_match = re.search(
         r"serving\s*size[:\s]*([^\n\r]{1,45})",
-        normalized,
+        scoped,
         flags=re.IGNORECASE,
     )
     serving_size = serving_match.group(1).strip() if serving_match else None
@@ -64,25 +143,17 @@ def parse_nutrition_label_text(raw_text: str) -> NutritionLabelData:
 
     servings_per_container = _first_float(
         r"(\d+(?:\.\d+)?)\s*servings?\s*per\s*(?:container|pack|package)",
-        normalized,
+        scoped,
     ) or _first_float(
         r"(?:servings?\s*per\s*(?:container|pack|package)|about)\s*[:\s]*(\d+(?:\.\d+)?)",
-        normalized,
+        scoped,
     )
-    calories = (
-        _first_float(r"(?:calories|energy)\s*[:\s]*(\d+(?:\.\d+)?)\s*(?:kcal)?", normalized)
-        or 0.0
-    )
-    fat = _first_float(r"(?:total\s*)?fats?\s*[:\s]*(\d+(?:\.\d+)?)\s*g", normalized) or 0.0
-    carbs = (
-        _first_float(r"(?:total\s*)?carb(?:ohydrate)?s?\s*[:\s]*(\d+(?:\.\d+)?)\s*g", normalized)
-        or 0.0
-    )
-    fiber = (
-        _first_float(r"(?:dietary\s*)?fib(?:er|re)\s*[:\s]*(\d+(?:\.\d+)?)\s*g", normalized)
-        or 0.0
-    )
-    protein = _first_float(r"proteins?\s*[:\s]*(\d+(?:\.\d+)?)\s*g", normalized) or 0.0
+    calories = _parse_energy_kcal(scoped)
+    # Allow single newline wrap between nutrient name and value
+    fat = _first_float(r"(?:total\s*)?fats?[:\s\n]{1,6}(\d+(?:\.\d+)?)\s*g\b", scoped) or 0.0
+    carbs = _first_float(r"(?:total\s*)?carb(?:ohydrate)?s?[:\s\n]{1,6}(\d+(?:\.\d+)?)\s*g\b", scoped) or 0.0
+    fiber = _first_float(r"(?:dietary\s*)?fib(?:er|re)[:\s\n]{1,6}(\d+(?:\.\d+)?)\s*g\b", scoped) or 0.0
+    protein = _first_float(r"proteins?[:\s\n]{1,6}(\d+(?:\.\d+)?)\s*g\b", scoped) or 0.0
 
     return NutritionLabelData(
         serving_size=serving_size,
@@ -96,6 +167,25 @@ def parse_nutrition_label_text(raw_text: str) -> NutritionLabelData:
     )
 
 
+def try_local_ocr(image_path: Path) -> Optional[str]:
+    """Tier 1 fast local CPU OCR via RapidOCR (if installed; GMS-free)."""
+    global _RAPID_OCR_INSTANCE
+    try:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore
+    except ImportError:
+        return None
+    try:
+        if _RAPID_OCR_INSTANCE is None:
+            _RAPID_OCR_INSTANCE = RapidOCR()
+        result, _ = _RAPID_OCR_INSTANCE(str(image_path))
+        if not result:
+            return None
+        lines = [str(item[1]) for item in result if len(item) >= 2 and item[1]]
+        return "\n".join(lines).strip() or None
+    except Exception:
+        return None
+
+
 async def analyze_nutrition_label_with_gemini(
     image_path: Path,
     *,
@@ -103,15 +193,14 @@ async def analyze_nutrition_label_with_gemini(
     model: Optional[str] = None,
     timeout_s: float = 20.0,
 ) -> tuple[str, NutritionLabelData]:
-    """Use Gemini Vision as a curved/messy Nutrition Facts label OCR + parser."""
+    """Use Gemini Vision as Tier 3 OCR fallback on a cropped/CLAHE-enhanced 1024px WebP."""
     key = (api_key or "").strip() or settings.gemini_api_key.strip()
     if not key:
         raise RuntimeError("GEMINI_API_KEY is not configured for label photo OCR.")
 
     model_name = (model or settings.gemini_model).strip()
-    image_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
-    mime, _ = mimetypes.guess_type(str(image_path))
-    mime_type = mime if (mime and mime.startswith("image/")) else "image/jpeg"
+    image_bytes, mime_type = preprocess_image_for_vlm(image_path, max_dim=1024, quality=80, clahe=True)
+    image_b64 = base64.b64encode(image_bytes).decode("ascii")
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
     payload = {
@@ -129,11 +218,11 @@ async def analyze_nutrition_label_with_gemini(
         },
     }
 
-    async with httpx.AsyncClient(timeout=timeout_s) as client:
-        resp = await client.post(url, params={"key": key}, json=payload)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Gemini Label OCR error ({resp.status_code}): {resp.text[:300]}")
-        body = resp.json()
+    client = get_http_client()
+    resp = await client.post(url, params={"key": key}, json=payload, timeout=timeout_s)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Gemini Label OCR error ({resp.status_code}): {resp.text[:300]}")
+    body = resp.json()
 
     candidates = body.get("candidates") or []
     parts = candidates[0].get("content", {}).get("parts") or [] if candidates else []
@@ -169,6 +258,7 @@ def build_label_estimate(
     servings_consumed: float,
     source: str,
     note: Optional[str] = None,
+    raw_text: str = "",
 ) -> NutritionEstimate:
     mult = max(0.1, servings_consumed)
     total_weight = round(label_data.serving_weight_g * mult, 1)
@@ -184,13 +274,28 @@ def build_label_estimate(
     if label_data.servings_per_container:
         default_note += f" ({label_data.servings_per_container:g} servings/container)"
 
+    atwater = validate_atwater(
+        label_data.calories_per_serving,
+        label_data.protein_g,
+        label_data.carbs_g,
+        label_data.fat_g,
+        label_data.fiber_g,
+        raw_text=raw_text or product_name,
+    )
+    atwater_warning: Optional[str] = None
+    final_note = note or default_note
+    if not atwater.valid and atwater.warning:
+        atwater_warning = atwater.warning
+        final_note = f"{final_note} {atwater.warning}".strip()
+
     return NutritionEstimate(
         food_label=product_name.strip() or "Nutrition Label Item",
-        confidence=0.95,
+        confidence=0.95 if atwater.valid else 0.68,
         volume_cm3=None,
         density_g_per_cm3=None,
         estimated_weight_g=total_weight,
         macros=macros,
         source=source,
-        notes=note or default_note,
+        notes=final_note,
+        atwater_warning=atwater_warning,
     )

@@ -1,18 +1,19 @@
-"""Zero-card metric scale recovery for Pipeline C (Stage 2).
+"""Zero-card metric scale recovery & cached Apache-2.0 depth model (OPT-09 / OPT-10).
 
 Recovers `cm_per_colmap_unit` directly from video frames + COLMAP sparse geometry without
 requiring a printed ArUco marker:
-1. Primary: Monocular Metric Depth AI (`depth-anything/Depth-Anything-V2-Metric-Hypersim-Small`
-   via HuggingFace `transformers` on Colab GPU), focal-length adjusted to COLMAP `fx` and
-   aligned via trimmed median against foreground COLMAP 3D point depths.
-2. Fallback: Tabletop camera-distance prior (~32 cm typical phone-to-plate orbit distance)
-   computed from foreground COLMAP camera-space Z depths so scale never blows up 10x.
+1. Primary: Monocular Metric Depth AI (`depth-anything/Depth-Anything-V2-Metric-Hypersim-Small-hf`,
+   **Apache-2.0** commercial-safe license). Cached in the warm worker process and lazily evicted
+   only when free RAM drops below `settings.min_free_ram_gb`.
+2. Fallback: Tabletop camera-distance prior (~32 cm typical phone-to-plate orbit distance).
 """
 
 from __future__ import annotations
 
+import gc
 import math
 import statistics
+import threading
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -21,7 +22,43 @@ from app.pipeline_c.colmap_io import CameraIntrinsics, CameraPose
 # Hypersim indoor metric depth training canonical focal ratio (~60 deg horizontal FOV)
 HYPERSIM_CANONICAL_FOCAL_RATIO = 0.866
 DEFAULT_TABLETOP_CAMERA_DIST_CM = 32.0
-METRIC_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Hypersim-Small-hf"
+METRIC_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Hypersim-Small-hf"  # Apache-2.0
+
+_MODEL_LOCK = threading.Lock()
+_DEPTH_MODEL_CACHE: Optional[tuple[object, object, str]] = None
+
+
+def evict_depth_model() -> None:
+    """Release cached Depth-Anything-V2-Small model from RAM/VRAM."""
+    global _DEPTH_MODEL_CACHE
+    with _MODEL_LOCK:
+        _DEPTH_MODEL_CACHE = None
+    gc.collect()
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _get_or_load_depth_model():
+    global _DEPTH_MODEL_CACHE
+    if _DEPTH_MODEL_CACHE is not None:
+        return _DEPTH_MODEL_CACHE
+    with _MODEL_LOCK:
+        if _DEPTH_MODEL_CACHE is not None:
+            return _DEPTH_MODEL_CACHE
+        import torch  # type: ignore
+        from transformers import AutoImageProcessor, AutoModelForDepthEstimation  # type: ignore
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        processor = AutoImageProcessor.from_pretrained(METRIC_DEPTH_MODEL_ID)
+        model = AutoModelForDepthEstimation.from_pretrained(METRIC_DEPTH_MODEL_ID).to(device)
+        model.eval()
+        _DEPTH_MODEL_CACHE = (processor, model, device)
+        return _DEPTH_MODEL_CACHE
 
 
 def collect_foreground_colmap_depths(
@@ -66,7 +103,6 @@ def collect_foreground_colmap_depths(
                 obs.append((u, v, zc))
 
         if len(obs) >= 6:
-            # Keep closest 70% in Z to reject background counters/walls sneaking into center ROI
             obs.sort(key=lambda item: item[2])
             keep_n = max(6, int(len(obs) * 0.70))
             per_frame[img_name] = obs[:keep_n]
@@ -117,10 +153,48 @@ def align_colmap_to_metric_depth_maps(
     return {
         "method": "metric_depth_ai",
         "model": METRIC_DEPTH_MODEL_ID,
+        "license": "Apache-2.0",
         "views_used": frames_used,
         "samples_aligned": len(ratios),
         "cm_per_colmap_unit": round(cm_per_unit, 6),
     }
+
+
+def predict_depth_maps_meters(
+    images_dir: Path,
+    image_names: list[str],
+) -> dict[str, tuple[object, int, int]]:
+    """Run cached Apache-2.0 Depth-Anything-V2-Metric-Indoor-Small across selected keyframes."""
+    import numpy as np  # type: ignore
+    from PIL import Image  # type: ignore
+    import torch  # type: ignore
+
+    processor, model, device = _get_or_load_depth_model()
+    depth_maps_m: dict[str, tuple[object, int, int]] = {}
+    with torch.no_grad():
+        for img_name in image_names:
+            img_path = images_dir / img_name
+            if not img_path.exists():
+                continue
+            pil_img = Image.open(img_path).convert("RGB")
+            w, h = pil_img.size
+            inputs = processor(images=pil_img, return_tensors="pt").to(device)
+            outputs = model(**inputs)
+            if hasattr(processor, "post_process_depth_estimation"):
+                post = processor.post_process_depth_estimation(
+                    outputs, target_sizes=[(h, w)]
+                )
+                depth_tensor = post[0]["predicted_depth"]
+            else:
+                depth_tensor = torch.nn.functional.interpolate(
+                    outputs.predicted_depth.unsqueeze(1),
+                    size=(h, w),
+                    mode="bicubic",
+                    align_corners=False,
+                ).squeeze(1)[0]
+            depth_np = depth_tensor.detach().cpu().numpy().astype(np.float32)
+            depth_maps_m[img_name] = (depth_np, w, h)
+    return depth_maps_m
 
 
 def estimate_scale_with_depth_anything(
@@ -128,58 +202,17 @@ def estimate_scale_with_depth_anything(
     cameras: dict[int, CameraIntrinsics],
     poses: dict[str, CameraPose],
     foreground_obs: dict[str, list[tuple[float, float, float]]],
+    *,
+    exif_focal_px: Optional[float] = None,
 ) -> Optional[dict]:
-    """Run Depth Anything V2 Metric Indoor on selected keyframes and align COLMAP scale."""
+    """Run cached Depth Anything V2 Metric Indoor Small on selected keyframes and align scale."""
     if not foreground_obs:
         return None
 
     try:
-        import gc
-        import numpy as np
-        from PIL import Image
-        import torch
-        from transformers import AutoImageProcessor, AutoModelForDepthEstimation  # type: ignore
-    except ImportError:
-        return None
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    try:
-        processor = AutoImageProcessor.from_pretrained(METRIC_DEPTH_MODEL_ID)
-        model = AutoModelForDepthEstimation.from_pretrained(METRIC_DEPTH_MODEL_ID).to(device)
-        model.eval()
+        depth_maps_m = predict_depth_maps_meters(images_dir, list(foreground_obs.keys()))
     except Exception:
         return None
-
-    depth_maps_m: dict[str, tuple[object, int, int]] = {}
-    try:
-        with torch.no_grad():
-            for img_name in foreground_obs:
-                img_path = images_dir / img_name
-                if not img_path.exists():
-                    continue
-                pil_img = Image.open(img_path).convert("RGB")
-                w, h = pil_img.size
-                inputs = processor(images=pil_img, return_tensors="pt").to(device)
-                outputs = model(**inputs)
-                if hasattr(processor, "post_process_depth_estimation"):
-                    post = processor.post_process_depth_estimation(
-                        outputs, target_sizes=[(h, w)]
-                    )
-                    depth_tensor = post[0]["predicted_depth"]
-                else:
-                    depth_tensor = torch.nn.functional.interpolate(
-                        outputs.predicted_depth.unsqueeze(1),
-                        size=(h, w),
-                        mode="bicubic",
-                        align_corners=False,
-                    ).squeeze(1)[0]
-                depth_np = depth_tensor.detach().cpu().numpy().astype(np.float32)
-                depth_maps_m[img_name] = (depth_np, w, h)
-    finally:
-        del model, processor
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
     if not depth_maps_m:
         return None
@@ -194,9 +227,9 @@ def estimate_scale_with_depth_anything(
         d_meters = float(depth_np[py, px])
         if not math.isfinite(d_meters) or d_meters <= 0.05:
             return None
-        # Focal-length adjustment from Hypersim canonical FOV to COLMAP recovered camera fx
+        eff_fx = exif_focal_px if (exif_focal_px and exif_focal_px > 10.0) else cam.fx
         f_canon = HYPERSIM_CANONICAL_FOCAL_RATIO * max(cam.width, cam.height)
-        focal_scale = max(0.55, min(1.75, cam.fx / max(f_canon, 1.0)))
+        focal_scale = max(0.55, min(1.75, eff_fx / max(f_canon, 1.0)))
         return d_meters * 100.0 * focal_scale
 
     return align_colmap_to_metric_depth_maps(cameras, poses, foreground_obs, lookup_depth_cm)
@@ -226,11 +259,15 @@ def recover_zero_card_metric_scale(
     cameras: dict[int, CameraIntrinsics],
     poses: dict[str, CameraPose],
     points_xyz: list[list[float]],
+    *,
+    exif_focal_px: Optional[float] = None,
 ) -> dict:
-    """Recover metric scale without any ArUco card: Metric Depth AI -> Camera Distance Prior."""
+    """Recover metric scale without any ArUco card: Metric Depth AI (Apache-2.0) -> Camera Prior."""
     fg_obs = collect_foreground_colmap_depths(cameras, poses, points_xyz)
 
-    depth_ai_scale = estimate_scale_with_depth_anything(images_dir, cameras, poses, fg_obs)
+    depth_ai_scale = estimate_scale_with_depth_anything(
+        images_dir, cameras, poses, fg_obs, exif_focal_px=exif_focal_px
+    )
     if depth_ai_scale is not None:
         return depth_ai_scale
 

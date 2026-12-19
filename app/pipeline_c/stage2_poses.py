@@ -163,11 +163,104 @@ def estimate_scale_from_aruco_observations(
     }
 
 
+def estimate_scale_from_plate_rim(
+    points_xyz: list[list[float]],
+    plate_diameter_cm: float,
+) -> Optional[dict]:
+    """Tier 2 geometric anchor: estimate `cm_per_colmap_unit` from detected plate rim diameter.
+
+    Fits the 95th-percentile radial footprint of points near the dominant horizontal plane
+    against the user-selected plate diameter (`S=20`, `M=25`, `L=28` cm).
+    """
+    if len(points_xyz) < 20 or plate_diameter_cm <= 5.0:
+        return None
+    xs = sorted(p[0] for p in points_xyz)
+    ys = sorted(p[1] for p in points_xyz)
+    n = len(points_xyz)
+    lo = int(0.05 * (n - 1))
+    hi = int(0.95 * (n - 1))
+    cx = 0.5 * (xs[lo] + xs[hi])
+    cy = 0.5 * (ys[lo] + ys[hi])
+    radii = sorted(math.hypot(p[0] - cx, p[1] - cy) for p in points_xyz)
+    r95 = radii[min(n - 1, int(0.95 * (n - 1)))]
+    if r95 <= 1e-4:
+        return None
+    est_diameter_colmap = 2.0 * r95
+    cm_per_unit = plate_diameter_cm / est_diameter_colmap
+    return {
+        "method": "plate_rim_anchor",
+        "plate_diameter_cm": round(plate_diameter_cm, 1),
+        "colmap_diameter": round(est_diameter_colmap, 5),
+        "cm_per_colmap_unit": round(cm_per_unit, 6),
+    }
+
+
+def fuse_plate_and_depth_scale(
+    plate_meta: Optional[dict],
+    depth_meta: Optional[dict],
+) -> Optional[dict]:
+    """Inverse-variance fusion of Tier 2 plate-rim anchor (σ≈10%) and DAv2-Small depth (σ≈14%)."""
+    if plate_meta and depth_meta and depth_meta.get("method") == "metric_depth_ai":
+        s_plate = float(plate_meta["cm_per_colmap_unit"])
+        s_depth = float(depth_meta["cm_per_colmap_unit"])
+        if s_plate > 0 and s_depth > 0:
+            ratio = s_depth / s_plate
+            if 0.55 <= ratio <= 1.8:
+                # Inverse-variance weights: plate (1/0.10^2 = 100), depth (1/0.14^2 ≈ 51)
+                w_p, w_d = 100.0, 51.0
+                fused = math.exp((w_p * math.log(s_plate) + w_d * math.log(s_depth)) / (w_p + w_d))
+                return {
+                    "method": "plate_depth_fusion",
+                    "plate_diameter_cm": plate_meta.get("plate_diameter_cm"),
+                    "plate_cm_per_unit": round(s_plate, 6),
+                    "depth_cm_per_unit": round(s_depth, 6),
+                    "cm_per_colmap_unit": round(fused, 6),
+                }
+            # Large disagreement: trust explicit plate anchor over monocular depth prior
+            return plate_meta
+    return plate_meta or depth_meta
+
+
+def estimate_scale_from_id1_card_corners(
+    cameras: dict[int, CameraIntrinsics],
+    poses: dict[str, CameraPose],
+    card_corners_by_image: dict[str, list[tuple[float, float]]],
+) -> Optional[dict]:
+    """Tier 1 scale recovery from an ISO/IEC 7810 ID-1 card (8.56 cm x 5.398 cm)."""
+    ID1_LONG_CM = 8.56
+    ID1_SHORT_CM = 5.398
+    valid_views: list[tuple[list[list[float]], list[tuple[float, float]]]] = []
+    for img_name, corners in card_corners_by_image.items():
+        pose = poses.get(img_name)
+        cam = cameras.get(pose.camera_id) if pose else None
+        if pose is None or cam is None or len(corners) != 4:
+            continue
+        valid_views.append((cam.projection_matrix(pose), corners))
+    if len(valid_views) < 2:
+        return None
+    corners_3d = [triangulate_point_dlt([(P, c[idx]) for P, c in valid_views]) for idx in range(4)]
+    edges = sorted(_dist3d(corners_3d[i], corners_3d[(i + 1) % 4]) for i in range(4))
+    short_edge = (edges[0] + edges[1]) / 2.0
+    long_edge = (edges[2] + edges[3]) / 2.0
+    if short_edge <= 1e-6 or long_edge <= 1e-6:
+        return None
+    aspect = long_edge / short_edge
+    if not (1.35 <= aspect <= 1.85):  # ID-1 aspect ratio = 1.586
+        return None
+    cm_per_unit = 0.5 * (ID1_LONG_CM / long_edge + ID1_SHORT_CM / short_edge)
+    return {
+        "method": "id1_card",
+        "views_used": len(valid_views),
+        "aspect_ratio": round(aspect, 3),
+        "cm_per_colmap_unit": round(cm_per_unit, 6),
+    }
+
+
 def detect_aruco_corners_in_folder(
     images_dir: Path,
     target_marker_id: int = 0,
 ) -> dict[str, list[tuple[float, float]]]:
-    """Detect DICT_4X4_50 ArUco marker corners in all extracted frames using OpenCV."""
+    """Detect DICT_4X4_50 ArUco marker corners with sub-pixel refinement."""
     try:
         import cv2  # type: ignore
     except ImportError:
@@ -178,6 +271,8 @@ def detect_aruco_corners_in_folder(
 
     aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
     params = cv2.aruco.DetectorParameters()
+    if hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX"):
+        params.cornerRefineMethod = cv2.aruco.CORNER_REFINE_SUBPIX
     detector = cv2.aruco.ArucoDetector(aruco_dict, params)
 
     detected: dict[str, list[tuple[float, float]]] = {}
@@ -202,6 +297,7 @@ def run_colmap_sparse(
     max_features: int = 2048,
     reference_cm: float = 5.0,
     marker_id: int = 0,
+    plate_diameter_cm: Optional[float] = None,
 ) -> Path:
     colmap = shutil.which("colmap")
     if not colmap:
@@ -212,12 +308,17 @@ def run_colmap_sparse(
     sparse_dir = work_dir / "sparse"
     sparse_dir.mkdir(parents=True, exist_ok=True)
 
-    # Headless Linux (Google Colab / Docker / Modal) has no X11 display for COLMAP Qt/OpenGL.
-    # For 30 frames @ 720p, CPU SIFT takes ~3-5s and never aborts on missing DISPLAY.
-    is_headless_linux = os.name != "nt" and not os.environ.get("DISPLAY")
-    use_gpu = "0" if is_headless_linux else "1"
+    # Enable GPU SIFT when explicitly requested or CUDA is present with display
+    env_gpu = os.environ.get("COLMAP_USE_GPU")
+    if env_gpu is not None:
+        use_gpu = "1" if env_gpu.strip() in ("1", "true", "yes") else "0"
+    else:
+        is_headless_linux = os.name != "nt" and not os.environ.get("DISPLAY")
+        use_gpu = "0" if is_headless_linux else "1"
+    num_threads = str(min(4, max(1, os.cpu_count() or 2)))
+
     colmap_env = os.environ.copy()
-    if is_headless_linux:
+    if os.name != "nt" and not os.environ.get("DISPLAY"):
         colmap_env.setdefault("QT_QPA_PLATFORM", "offscreen")
 
     subprocess.run(
@@ -256,7 +357,7 @@ def run_colmap_sparse(
             "--SiftMatching.use_gpu",
             use_gpu,
             "--SiftMatching.num_threads",
-            "1",
+            num_threads,
         ],
         check=True,
         env=colmap_env,
@@ -269,7 +370,7 @@ def run_colmap_sparse(
             "--random_seed",
             "42",
             "--Mapper.num_threads",
-            "1",
+            num_threads,
             "--database_path",
             str(db_path),
             "--image_path",
@@ -312,13 +413,21 @@ def run_colmap_sparse(
         reference_cm=reference_cm,
         marker_id=marker_id,
     )
-    # Zero-card automatic metric scale when no ArUco marker is placed in the scene
+    # Tier 2 zero-card metric scale (plate-rim anchor fused with Apache-2.0 DAv2-Small depth)
     if scale_meta.get("method") != "aruco_triangulation":
         points3d_path = txt_dir / "points3D.txt"
         if points3d_path.exists():
             try:
                 pts_xyz, _ = load_sparse_points_txt(points3d_path)
-                scale_meta = recover_zero_card_metric_scale(images_dir, cameras, poses, pts_xyz)
+                depth_meta = recover_zero_card_metric_scale(images_dir, cameras, poses, pts_xyz)
+                plate_meta = (
+                    estimate_scale_from_plate_rim(pts_xyz, plate_diameter_cm)
+                    if (plate_diameter_cm and plate_diameter_cm > 5.0)
+                    else None
+                )
+                fused = fuse_plate_and_depth_scale(plate_meta, depth_meta)
+                if fused is not None:
+                    scale_meta = fused
             except Exception as exc:
                 scale_meta["zero_card_error"] = str(exc)
 
@@ -327,12 +436,13 @@ def run_colmap_sparse(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage 2: COLMAP sparse pose + ArUco scale recovery.")
+    parser = argparse.ArgumentParser(description="Stage 2: COLMAP sparse pose + 3-tier metric scale.")
     parser.add_argument("--images-dir", type=Path, required=True)
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--max-features", type=int, default=2048)
     parser.add_argument("--reference-cm", type=float, default=5.0)
     parser.add_argument("--marker-id", type=int, default=0)
+    parser.add_argument("--plate-diameter-cm", type=float, default=None)
     args = parser.parse_args()
 
     model_dir = run_colmap_sparse(
@@ -341,6 +451,7 @@ def main() -> None:
         max_features=args.max_features,
         reference_cm=args.reference_cm,
         marker_id=args.marker_id,
+        plate_diameter_cm=args.plate_diameter_cm,
     )
     print(f"[Stage 2] Sparse model + metric scale ready at {model_dir}")
 

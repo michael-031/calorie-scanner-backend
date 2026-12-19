@@ -3,7 +3,9 @@ FROM nvidia/cuda:12.4.1-devel-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
-    MAX_JOBS=2
+    MAX_JOBS=2 \
+    KEEP_DEBUG_ARTIFACTS=false \
+    DEFAULT_3D_ENGINE=auto
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3.11 python3.11-venv python3-pip \

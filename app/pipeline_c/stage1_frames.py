@@ -67,6 +67,38 @@ def _probe_image_dimensions(image_path: Path) -> tuple[int, int]:
     return (0, 0)
 
 
+def select_sharp_keyframes(frame_paths: list[Path], target_count: int = 30) -> list[Path]:
+    """Select the sharpest frame (highest Laplacian variance) within each temporal bucket.
+
+    Gracefully returns `frame_paths[:target_count]` if OpenCV is not installed.
+    """
+    if len(frame_paths) <= target_count or target_count <= 0:
+        return frame_paths
+    try:
+        import cv2  # type: ignore
+    except ImportError:
+        return frame_paths[:target_count]
+
+    bucket_size = len(frame_paths) / float(target_count)
+    selected: list[Path] = []
+    for i in range(target_count):
+        lo = int(round(i * bucket_size))
+        hi = max(lo + 1, int(round((i + 1) * bucket_size)))
+        candidates = frame_paths[lo:hi]
+        best_path = candidates[0]
+        best_score = -1.0
+        for p in candidates:
+            gray = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+            if gray is None:
+                continue
+            score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            if score > best_score:
+                best_score = score
+                best_path = p
+        selected.append(best_path)
+    return selected
+
+
 def extract_frames(
     video_path: Path,
     out_dir: Path,
@@ -86,7 +118,14 @@ def extract_frames(
         old.unlink()
 
     duration = _probe_duration_seconds(video_path)
-    target_fps = max(max_frames / duration, 1.0)
+    # Oversample slightly (1.5x) when OpenCV is available so blur filter can pick the sharpest frames
+    oversample = 1.5
+    try:
+        import cv2  # type: ignore  # noqa: F401
+        raw_cap = max(max_frames, int(round(max_frames * oversample)))
+    except ImportError:
+        raw_cap = max_frames
+    target_fps = max(raw_cap / duration, 1.0)
 
     # Cap height to max_height while preserving aspect ratio & even width
     vf = f"fps={target_fps:.3f},scale=-2:'min({max_height},ih)'"
@@ -100,7 +139,7 @@ def extract_frames(
         "-vf",
         vf,
         "-frames:v",
-        str(max_frames),
+        str(raw_cap),
         "-q:v",
         "3",
         output_pattern,
@@ -110,6 +149,27 @@ def extract_frames(
         raise RuntimeError(f"FFmpeg frame extraction failed: {proc.stderr[-400:]}")
 
     frames = sorted(out_dir.glob("frame_*.jpg"))
+    if len(frames) > max_frames:
+        keep_set = set(select_sharp_keyframes(frames, target_count=max_frames))
+        for p in frames:
+            if p not in keep_set:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        frames = sorted(out_dir.glob("frame_*.jpg"))
+        # Renumber sequentially so sequential matchers see contiguous indices
+        temp_paths: list[Path] = []
+        for idx, p in enumerate(frames, start=1):
+            tmp = out_dir / f"_tmp_{idx:04d}.jpg"
+            p.rename(tmp)
+            temp_paths.append(tmp)
+        frames = []
+        for idx, tmp in enumerate(temp_paths, start=1):
+            dst = out_dir / f"frame_{idx:04d}.jpg"
+            tmp.rename(dst)
+            frames.append(dst)
+
     if len(frames) < 8:
         raise RuntimeError(f"Expected at least 8 frames for 3D reconstruction, got {len(frames)}.")
 
