@@ -216,7 +216,11 @@ def fuse_plate_and_depth_scale(
                     "depth_cm_per_unit": round(s_depth, 6),
                     "cm_per_colmap_unit": round(fused, 6),
                 }
-            # Large disagreement: trust explicit plate anchor over monocular depth prior
+            if ratio > 1.8:
+                # Background table/room points often inflate r95 far past the physical plate rim;
+                # prefer monocular metric depth over a severely shrunken plate-rim scale.
+                return {**depth_meta, "plate_override_reason": "background_inflated_plate_radius"}
+            # Large disagreement in opposite direction: trust explicit plate anchor
             return plate_meta
     return plate_meta or depth_meta
 

@@ -505,3 +505,35 @@ def test_all_pipeline_c_modules_import_cleanly():
     for mod_name in modules:
         mod = importlib.import_module(mod_name)
         assert mod is not None
+
+
+def test_plate_depth_fusion_rejects_background_inflated_plate():
+    # Normal agreement fuses via inverse variance
+    plate = {"method": "plate_rim_anchor", "plate_diameter_cm": 25.0, "cm_per_colmap_unit": 1.0}
+    depth = {"method": "metric_depth_ai", "cm_per_colmap_unit": 1.2}
+    fused = fuse_plate_and_depth_scale(plate, depth)
+    assert fused is not None and fused["method"] == "plate_depth_fusion"
+
+    # Background-inflated plate radius (s_depth / s_plate > 1.8) must fall back to metric_depth_ai
+    depth_far = {"method": "metric_depth_ai", "cm_per_colmap_unit": 3.5}
+    overridden = fuse_plate_and_depth_scale(plate, depth_far)
+    assert overridden is not None
+    assert overridden["method"] == "metric_depth_ai"
+    assert overridden["plate_override_reason"] == "background_inflated_plate_radius"
+
+
+def test_tsdf_backprojection_recovers_world_coords():
+    np = pytest.importorskip("numpy")
+
+    from app.pipeline_c.tsdf_engine import _backproject_rgbd_to_world
+
+    # Synthetic back-projection check: R=I, t=(0, 0, 0.5m), depth=0.5m -> world point at (0, 0, 0)
+    cam = CameraIntrinsics(1, "PINHOLE", 8, 8, 10.0, 10.0, 4.0, 4.0)
+    pose = CameraPose(1, "f1.jpg", 1, (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 5.0))
+    depth_map = np.full((8, 8), 0.5, dtype=np.float32)
+    rgb = np.full((8, 8, 3), (200, 100, 50), dtype=np.uint8)
+    pts, cols = _backproject_rgbd_to_world(depth_map, rgb, cam, pose, m_per_unit=0.1, stride=4)
+    assert pts.shape == (4, 3)
+    # Pixel (u=4, v=4) is at index where xc=0, yc=0, zc=0.5 -> world=(0, 0, 0)
+    assert np.any(np.all(np.abs(pts - np.array([0.0, 0.0, 0.0])) < 1e-3, axis=1))
+    assert np.all(cols == np.array([200, 100, 50], dtype=np.uint8))

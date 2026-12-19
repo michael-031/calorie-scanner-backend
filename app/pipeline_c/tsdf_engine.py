@@ -24,6 +24,48 @@ from app.pipeline_c.metric_depth import (
 )
 
 
+def _backproject_rgbd_to_world(
+    depth_m,
+    rgb_np,
+    cam,
+    pose,
+    m_per_unit: float,
+    *,
+    stride: int = 4,
+    min_depth_m: float = 0.05,
+    max_depth_m: float = 3.0,
+):
+    """Lift valid aligned RGB-D pixels into world coordinates (meters) via camera pose."""
+    import numpy as np  # type: ignore
+
+    h, w = depth_m.shape[:2]
+    sx = w / float(cam.width)
+    sy = h / float(cam.height)
+    fx = cam.fx * sx
+    fy = cam.fy * sy
+    cx = cam.cx * sx
+    cy = cam.cy * sy
+
+    vs, us = np.mgrid[0:h:stride, 0:w:stride]
+    z = depth_m[0:h:stride, 0:w:stride].astype(np.float64)
+    valid = np.isfinite(z) & (z >= min_depth_m) & (z <= max_depth_m)
+    if not np.any(valid):
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.uint8)
+
+    zv = z[valid]
+    uv = us[valid].astype(np.float64)
+    vv = vs[valid].astype(np.float64)
+    xc = (uv - cx) / max(fx, 1e-6) * zv
+    yc = (vv - cy) / max(fy, 1e-6) * zv
+    pts_cam = np.stack([xc, yc, zv], axis=1)
+
+    R = np.asarray(pose.rotation_matrix(), dtype=np.float64)
+    t = np.asarray(pose.t, dtype=np.float64) * m_per_unit
+    pts_world = (pts_cam - t) @ R
+    cols = rgb_np[0:h:stride, 0:w:stride][valid].astype(np.uint8)
+    return pts_world, cols
+
+
 def run_tsdf_reconstruction(
     images_dir: Path,
     colmap_dir: Path,
@@ -58,24 +100,71 @@ def run_tsdf_reconstruction(
     if not depth_maps_m:
         raise RuntimeError("No depth maps could be predicted for TSDF fusion.")
 
+    selected_poses = {n: poses[n] for n in selected_names if n in poses}
     fg_obs: dict[str, list[tuple[float, float, float]]] = {}
     points3d_path = txt_dir / "points3D.txt"
     if points3d_path.exists():
         pts_xyz, _ = load_sparse_points_txt(points3d_path)
         fg_obs = collect_foreground_colmap_depths(
             cameras,
-            poses,
+            selected_poses,
             pts_xyz,
-            max_keyframes=len(selected_names),
+            max_keyframes=len(selected_poses),
             roi_margin=0.05,
         )
 
+    # First pass: compute scene-wide and per-frame depth-to-COLMAP alignment scales
+    all_ratios: list[float] = []
+    frame_ratios_map: dict[str, list[float]] = {}
+    aligned_fg_depths_m: list[float] = []
+    for name in selected_names:
+        if name not in depth_maps_m:
+            continue
+        pose = poses[name]
+        cam = cameras.get(pose.camera_id)
+        if cam is None:
+            continue
+        depth_np, w, h = depth_maps_m[name]
+        obs_list = fg_obs.get(name, [])
+        ratios: list[float] = []
+        for u, v, zc in obs_list:
+            px = max(0, min(w - 1, int(round(u * (w / float(cam.width))))))
+            py = max(0, min(h - 1, int(round(v * (h / float(cam.height))))))
+            d_pred = float(depth_np[py, px])
+            if np.isfinite(d_pred) and d_pred > 0.05 and zc > 0.01:
+                r = (zc * m_per_unit) / d_pred
+                ratios.append(r)
+                all_ratios.append(r)
+                aligned_fg_depths_m.append(zc * m_per_unit)
+        frame_ratios_map[name] = ratios
+
+    global_depth_scale = (
+        max(0.05, min(25.0, trimmed_median(all_ratios, trim_fraction=0.25)))
+        if len(all_ratios) >= 6
+        else 1.0
+    )
+
+    if aligned_fg_depths_m:
+        z_med_m = max(0.15, trimmed_median(aligned_fg_depths_m, trim_fraction=0.2))
+    else:
+        sample_meds = [
+            float(np.median(d[np.isfinite(d) & (d > 0.05)]) * global_depth_scale)
+            for d, _, _ in depth_maps_m.values()
+            if np.any(np.isfinite(d) & (d > 0.05))
+        ]
+        z_med_m = max(0.15, float(np.median(sample_meds))) if sample_meds else 0.45
+
+    eff_voxel_m = max(0.002, min(0.015, z_med_m * 0.012))
+    eff_sdf_trunc_m = max(eff_voxel_m * 6.0, z_med_m * 0.09)
+    eff_depth_trunc_m = max(2.5, z_med_m * 4.5)
+
     volume = o3d.pipelines.integration.ScalableTSDFVolume(
-        voxel_length=voxel_length_m,
-        sdf_trunc=sdf_trunc_m,
+        voxel_length=eff_voxel_m,
+        sdf_trunc=eff_sdf_trunc_m,
         color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8,
     )
 
+    prepared_frames: list[tuple[str, object, object, object, object]] = []
     for name in selected_names:
         if name not in depth_maps_m:
             continue
@@ -85,18 +174,14 @@ def run_tsdf_reconstruction(
             continue
         depth_np, w, h = depth_maps_m[name]
         depth_clean = np.where(np.isfinite(depth_np), depth_np, 0.0)
-        obs_list = fg_obs.get(name, [])
-        if len(obs_list) >= 6:
-            ratios: list[float] = []
-            for u, v, zc in obs_list:
-                px = max(0, min(w - 1, int(round(u * (w / float(cam.width))))))
-                py = max(0, min(h - 1, int(round(v * (h / float(cam.height))))))
-                d_pred = float(depth_clean[py, px])
-                if d_pred > 0.05:
-                    ratios.append((zc * m_per_unit) / d_pred)
-            if len(ratios) >= 6:
-                scale_adj = max(0.4, min(2.5, trimmed_median(ratios, trim_fraction=0.25)))
-                depth_clean = depth_clean * scale_adj
+        ratios = frame_ratios_map.get(name, [])
+        if len(ratios) >= 6:
+            lo_s = 0.75 * global_depth_scale
+            hi_s = 1.35 * global_depth_scale
+            scale_adj = max(lo_s, min(hi_s, trimmed_median(ratios, trim_fraction=0.25)))
+        else:
+            scale_adj = global_depth_scale
+        depth_clean = depth_clean * scale_adj
 
         rgb_np = np.ascontiguousarray(
             np.asarray(Image.open(images_dir / name).convert("RGB").resize((w, h)), dtype=np.uint8)
@@ -104,12 +189,13 @@ def run_tsdf_reconstruction(
         depth_mm = np.ascontiguousarray(
             np.clip(depth_clean * 1000.0, 0.0, 65535.0).astype(np.uint16)
         )
+        prepared_frames.append((name, depth_clean, rgb_np, cam, pose))
 
         rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
             o3d.geometry.Image(rgb_np),
             o3d.geometry.Image(depth_mm),
             depth_scale=1000.0,
-            depth_trunc=2.5,
+            depth_trunc=eff_depth_trunc_m,
             convert_rgb_to_intensity=False,
         )
 
@@ -129,9 +215,39 @@ def run_tsdf_reconstruction(
     pcd = volume.extract_point_cloud()
     pts_m = np.asarray(pcd.points, dtype=np.float64)
     cols = np.clip(np.round(np.asarray(pcd.colors, dtype=np.float64) * 255.0), 0, 255).astype(np.uint8)
+    tsdf_points = int(len(pts_m))
+    fallback_used: str | None = None
+
+    if tsdf_points < 500:
+        bp_pts_list = []
+        bp_cols_list = []
+        for _, depth_clean, rgb_np, cam, pose in prepared_frames:
+            pw, cw = _backproject_rgbd_to_world(
+                depth_clean,
+                rgb_np,
+                cam,
+                pose,
+                m_per_unit,
+                stride=4,
+                min_depth_m=0.05,
+                max_depth_m=eff_depth_trunc_m,
+            )
+            if len(pw) > 0:
+                bp_pts_list.append(pw)
+                bp_cols_list.append(cw)
+        if bp_pts_list:
+            bp_pcd = o3d.geometry.PointCloud()
+            bp_pcd.points = o3d.utility.Vector3dVector(np.concatenate(bp_pts_list, axis=0))
+            bp_pcd.colors = o3d.utility.Vector3dVector(
+                np.concatenate(bp_cols_list, axis=0).astype(np.float64) / 255.0
+            )
+            bp_pcd = bp_pcd.voxel_down_sample(eff_voxel_m)
+            pts_m = np.asarray(bp_pcd.points, dtype=np.float64)
+            cols = np.clip(np.round(np.asarray(bp_pcd.colors, dtype=np.float64) * 255.0), 0, 255).astype(np.uint8)
+            fallback_used = "multiview_rgbd_backprojection"
 
     if len(pts_m) == 0:
-        raise RuntimeError("TSDF volume produced zero surface points.")
+        raise RuntimeError("TSDF volume and RGB-D back-projection produced zero surface points.")
 
     if len(pts_m) > max_points:
         stride = max(1, len(pts_m) // max_points)
@@ -145,9 +261,20 @@ def run_tsdf_reconstruction(
     meta = {
         "engine": "tsdf_dav2_small",
         "license": "Apache-2.0",
-        "views_fused": len(depth_maps_m),
+        "views_fused": len(prepared_frames),
+        "z_med_m": round(z_med_m, 4),
+        "global_depth_scale": round(global_depth_scale, 4),
+        "eff_voxel_m": round(eff_voxel_m, 5),
+        "eff_sdf_trunc_m": round(eff_sdf_trunc_m, 5),
+        "tsdf_points": tsdf_points,
         "points_exported": int(len(pts_colmap)),
+        "fallback": fallback_used,
     }
+    print(
+        f"[Engine A TSDF] views={meta['views_fused']} z_med={meta['z_med_m']}m "
+        f"scale={meta['global_depth_scale']} voxel={meta['eff_voxel_m']}m "
+        f"tsdf_pts={tsdf_points} exported={meta['points_exported']} fallback={fallback_used}"
+    )
     (out_npz.parent / "tsdf_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return out_npz
 
