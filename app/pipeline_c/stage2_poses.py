@@ -271,16 +271,19 @@ def detect_aruco_corners_in_folder(
 
     aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
     params = cv2.aruco.DetectorParameters()
-    if hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX"):
-        params.cornerRefineMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-    detector = cv2.aruco.ArucoDetector(aruco_dict, params)
+    if hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX") and hasattr(params, "cornerRefinementMethod"):
+        params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    detector = cv2.aruco.ArucoDetector(aruco_dict, params) if hasattr(cv2.aruco, "ArucoDetector") else None
 
     detected: dict[str, list[tuple[float, float]]] = {}
     for img_path in sorted(images_dir.glob("*.jpg")):
         img = cv2.imread(str(img_path))
         if img is None:
             continue
-        corners_list, ids, _ = detector.detectMarkers(img)
+        if detector is not None:
+            corners_list, ids, _ = detector.detectMarkers(img)
+        else:
+            corners_list, ids, _ = cv2.aruco.detectMarkers(img, aruco_dict, parameters=params)
         if ids is None:
             continue
         for corners, mid in zip(corners_list, ids.flatten()):

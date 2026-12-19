@@ -15,8 +15,12 @@ import argparse
 import json
 from pathlib import Path
 
-from app.pipeline_c.colmap_io import parse_cameras_txt, parse_images_txt
-from app.pipeline_c.metric_depth import predict_depth_maps_meters
+from app.pipeline_c.colmap_io import load_sparse_points_txt, parse_cameras_txt, parse_images_txt
+from app.pipeline_c.metric_depth import (
+    collect_foreground_colmap_depths,
+    predict_depth_maps_meters,
+    trimmed_median,
+)
 
 
 def run_tsdf_reconstruction(
@@ -27,7 +31,7 @@ def run_tsdf_reconstruction(
     *,
     max_keyframes: int = 12,
     voxel_length_m: float = 0.004,
-    sdf_trunc_m: float = 0.02,
+    sdf_trunc_m: float = 0.025,
     max_points: int = 150_000,
 ) -> Path:
     """Fuse Apache-2.0 metric depth maps across calibrated poses into a binary `.npz` cloud."""
@@ -53,6 +57,18 @@ def run_tsdf_reconstruction(
     if not depth_maps_m:
         raise RuntimeError("No depth maps could be predicted for TSDF fusion.")
 
+    fg_obs: dict[str, list[tuple[float, float, float]]] = {}
+    points3d_path = txt_dir / "points3D.txt"
+    if points3d_path.exists():
+        pts_xyz, _ = load_sparse_points_txt(points3d_path)
+        fg_obs = collect_foreground_colmap_depths(
+            cameras,
+            poses,
+            pts_xyz,
+            max_keyframes=len(selected_names),
+            roi_margin=0.05,
+        )
+
     volume = o3d.pipelines.integration.ScalableTSDFVolume(
         voxel_length=voxel_length_m,
         sdf_trunc=sdf_trunc_m,
@@ -67,14 +83,32 @@ def run_tsdf_reconstruction(
         if cam is None:
             continue
         depth_np, w, h = depth_maps_m[name]
-        rgb_np = np.asarray(Image.open(images_dir / name).convert("RGB").resize((w, h)), dtype=np.uint8)
-        depth_mm = np.clip(depth_np * 1000.0, 0, 65535).astype(np.uint16)
+        depth_clean = np.where(np.isfinite(depth_np), depth_np, 0.0)
+        obs_list = fg_obs.get(name, [])
+        if len(obs_list) >= 6:
+            ratios: list[float] = []
+            for u, v, zc in obs_list:
+                px = max(0, min(w - 1, int(round(u * (w / float(cam.width))))))
+                py = max(0, min(h - 1, int(round(v * (h / float(cam.height))))))
+                d_pred = float(depth_clean[py, px])
+                if d_pred > 0.05:
+                    ratios.append((zc * m_per_unit) / d_pred)
+            if len(ratios) >= 6:
+                scale_adj = max(0.4, min(2.5, trimmed_median(ratios, trim_fraction=0.25)))
+                depth_clean = depth_clean * scale_adj
+
+        rgb_np = np.ascontiguousarray(
+            np.asarray(Image.open(images_dir / name).convert("RGB").resize((w, h)), dtype=np.uint8)
+        )
+        depth_mm = np.ascontiguousarray(
+            np.clip(depth_clean * 1000.0, 0.0, 65535.0).astype(np.uint16)
+        )
 
         rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
             o3d.geometry.Image(rgb_np),
             o3d.geometry.Image(depth_mm),
             depth_scale=1000.0,
-            depth_trunc=1.8,
+            depth_trunc=2.5,
             convert_rgb_to_intensity=False,
         )
 

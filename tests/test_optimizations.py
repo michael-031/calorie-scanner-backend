@@ -443,3 +443,44 @@ def test_project_3d_box_to_other_keyframe():
     assert len(box_dst) == 4
     # Moving camera left shifts projected object left (smaller xmin/xmax)
     assert box_dst[1] < 250.0 or box_dst[3] < 750.0
+
+
+def test_aruco_detector_uses_corner_refinement_method_and_valid_hf_depth_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import sys
+    import types
+
+    from app.pipeline_c.metric_depth import METRIC_DEPTH_MODEL_ID
+    from app.pipeline_c.stage2_poses import detect_aruco_corners_in_folder
+
+    assert METRIC_DEPTH_MODEL_ID == "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf"
+
+    created_params: list[object] = []
+
+    class SlottedDetectorParameters:
+        __slots__ = ("cornerRefinementMethod",)
+
+        def __init__(self):
+            self.cornerRefinementMethod = 0
+
+    class FakeArucoDetector:
+        def __init__(self, _aruco_dict, params):
+            created_params.append(params)
+
+        def detectMarkers(self, _img):
+            return [], None, []
+
+    fake_aruco = types.SimpleNamespace(
+        DICT_4X4_50=0,
+        CORNER_REFINE_SUBPIX=1,
+        getPredefinedDictionary=lambda _d: object(),
+        DetectorParameters=SlottedDetectorParameters,
+        ArucoDetector=FakeArucoDetector,
+    )
+    fake_cv2 = types.SimpleNamespace(aruco=fake_aruco, imread=lambda _p: object())
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+
+    (tmp_path / "frame_001.jpg").write_bytes(b"fake")
+    detected = detect_aruco_corners_in_folder(tmp_path, target_marker_id=0)
+    assert detected == {}
+    assert len(created_params) == 1
+    assert getattr(created_params[0], "cornerRefinementMethod") == 1

@@ -2,7 +2,7 @@
 
 Recovers `cm_per_colmap_unit` directly from video frames + COLMAP sparse geometry without
 requiring a printed ArUco marker:
-1. Primary: Monocular Metric Depth AI (`depth-anything/Depth-Anything-V2-Metric-Hypersim-Small-hf`,
+1. Primary: Monocular Metric Depth AI (`depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf`,
    **Apache-2.0** commercial-safe license). Cached in the warm worker process and lazily evicted
    only when free RAM drops below `settings.min_free_ram_gb`.
 2. Fallback: Tabletop camera-distance prior (~32 cm typical phone-to-plate orbit distance).
@@ -22,7 +22,7 @@ from app.pipeline_c.colmap_io import CameraIntrinsics, CameraPose
 # Hypersim indoor metric depth training canonical focal ratio (~60 deg horizontal FOV)
 HYPERSIM_CANONICAL_FOCAL_RATIO = 0.866
 DEFAULT_TABLETOP_CAMERA_DIST_CM = 32.0
-METRIC_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Hypersim-Small-hf"  # Apache-2.0
+METRIC_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf"  # Apache-2.0
 
 _MODEL_LOCK = threading.Lock()
 _DEPTH_MODEL_CACHE: Optional[tuple[object, object, str]] = None
