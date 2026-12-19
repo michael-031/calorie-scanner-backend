@@ -452,9 +452,9 @@ def build_food_surface_mesh(
     span_u = max(max_u - min_u, 0.5)
     span_v = max(max_v - min_v, 0.5)
 
-    cell = max(span_u, span_v) / 24.0
-    inner_u = max(8, min(28, int(math.ceil(span_u / cell))))
-    inner_v = max(8, min(28, int(math.ceil(span_v / cell))))
+    cell = max(span_u, span_v) / 36.0
+    inner_u = max(12, min(42, int(math.ceil(span_u / cell))))
+    inner_v = max(12, min(42, int(math.ceil(span_v / cell))))
     # +3 gives a 1-cell zero-height apron around all sides so the food closes onto the plate
     nu = inner_u + 3
     nv = inner_v + 3
@@ -520,33 +520,36 @@ def build_food_surface_mesh(
                     )
         occ = new_occ
 
-    # Smooth height & RGB for natural organic food form while keeping exact silhouette boundary at h=0
-    for _ in range(2):
-        next_h = [[0.0] * nv for _ in range(nu)]
-        next_rgb = [row[:] for row in grid_rgb]
-        for iu in range(1, nu - 1):
-            for iv in range(1, nv - 1):
-                if not occ[iu][iv]:
-                    continue
-                h_sum = 0.0
-                h_cnt = 0
-                r_sum, g_sum, b_sum, c_cnt = 0.0, 0.0, 0.0, 0
-                for du in (-1, 0, 1):
-                    for dv in (-1, 0, 1):
-                        ni, nj = iu + du, iv + dv
-                        w = 4 if (du == 0 and dv == 0) else 1
-                        h_sum += grid_h[ni][nj] * w
-                        h_cnt += w
-                        if occ[ni][nj]:
-                            r_sum += grid_rgb[ni][nj][0] * w
-                            g_sum += grid_rgb[ni][nj][1] * w
-                            b_sum += grid_rgb[ni][nj][2] * w
-                            c_cnt += w
-                next_h[iu][iv] = h_sum / h_cnt
-                if c_cnt > 0:
-                    next_rgb[iu][iv] = (r_sum / c_cnt, g_sum / c_cnt, b_sum / c_cnt)
-        grid_h = next_h
-        grid_rgb = next_rgb
+    # Strip isolated 1-neighbor fringe spikes so edges stay smooth instead of sawtooth cliffs
+    pruned_occ = [row[:] for row in occ]
+    for iu in range(1, nu - 1):
+        for iv in range(1, nv - 1):
+            if not occ[iu][iv]:
+                continue
+            n4 = int(occ[iu - 1][iv]) + int(occ[iu + 1][iv]) + int(occ[iu][iv - 1]) + int(occ[iu][iv + 1])
+            if n4 < 2:
+                pruned_occ[iu][iv] = False
+                grid_h[iu][iv] = 0.0
+    occ = pruned_occ
+
+    # Single edge-preserving height-only smooth pass (keeps food RGB crisp and avoids mountain blur)
+    next_h = [[0.0] * nv for _ in range(nu)]
+    for iu in range(1, nu - 1):
+        for iv in range(1, nv - 1):
+            if not occ[iu][iv]:
+                continue
+            h_sum = 0.0
+            h_cnt = 0
+            for du in (-1, 0, 1):
+                for dv in (-1, 0, 1):
+                    ni, nj = iu + du, iv + dv
+                    if not occ[ni][nj]:
+                        continue
+                    w = 6 if (du == 0 and dv == 0) else 1
+                    h_sum += grid_h[ni][nj] * w
+                    h_cnt += w
+            next_h[iu][iv] = h_sum / h_cnt if h_cnt > 0 else grid_h[iu][iv]
+    grid_h = next_h
 
     # Preserve peak measured height after smoothing
     peak = max((grid_h[iu][iv] for iu in range(nu) for iv in range(nv)), default=0.0)
@@ -556,7 +559,7 @@ def build_food_surface_mesh(
             for iv in range(nv):
                 grid_h[iu][iv] *= h_scale
 
-    # Colorize boundary apron vertices (h=0) with slightly shaded neighbor food RGB (ambient occlusion)
+    # Colorize boundary apron vertices (h=0) with gentle contact shading
     for iu in range(nu):
         for iv in range(nv):
             if occ[iu][iv]:
@@ -571,9 +574,9 @@ def build_food_surface_mesh(
                 r_avg = sum(c[0] for c in nbrs) / len(nbrs)
                 g_avg = sum(c[1] for c in nbrs) / len(nbrs)
                 b_avg = sum(c[2] for c in nbrs) / len(nbrs)
-                grid_rgb[iu][iv] = (r_avg * 0.76, g_avg * 0.76, b_avg * 0.76)
+                grid_rgb[iu][iv] = (r_avg * 0.90, g_avg * 0.90, b_avg * 0.90)
             else:
-                grid_rgb[iu][iv] = (mean_r * 0.76, mean_g * 0.76, mean_b * 0.76)
+                grid_rgb[iu][iv] = (mean_r * 0.90, mean_g * 0.90, mean_b * 0.90)
 
     vert_index: dict[tuple[int, int], int] = {}
     vertices: list[list[float]] = []
@@ -601,7 +604,8 @@ def build_food_surface_mesh(
 
     for iu in range(nu - 1):
         for iv in range(nv - 1):
-            if not (occ[iu][iv] or occ[iu + 1][iv] or occ[iu][iv + 1] or occ[iu + 1][iv + 1]):
+            occ_count = int(occ[iu][iv]) + int(occ[iu + 1][iv]) + int(occ[iu][iv + 1]) + int(occ[iu + 1][iv + 1])
+            if occ_count < 2:
                 continue
             v00 = get_vid(iu, iv)
             v10 = get_vid(iu + 1, iv)

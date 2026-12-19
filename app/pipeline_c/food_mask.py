@@ -10,6 +10,8 @@ Optimizations & bug fixes:
 
 from __future__ import annotations
 
+import gc
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -18,18 +20,67 @@ from app.pipeline_c.colmap_io import CameraIntrinsics, CameraPose, parse_cameras
 
 Point3D = tuple[float, float, float]
 
+SAM_MODEL_ID = "Zigeng/SlimSAM-uniform-50"
+_SAM_LOCK = threading.Lock()
+_SAM_CACHE: Optional[tuple[object, object, str]] = None
+
+
+def evict_sam_model() -> None:
+    """Release cached SlimSAM model from RAM/VRAM."""
+    global _SAM_CACHE
+    with _SAM_LOCK:
+        _SAM_CACHE = None
+    gc.collect()
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _should_use_sam() -> bool:
+    if settings.enable_cloud_sam:
+        return True
+    try:
+        import torch  # type: ignore
+        import transformers  # type: ignore  # noqa: F401
+
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def _get_or_load_sam_model():
+    global _SAM_CACHE
+    if _SAM_CACHE is not None:
+        return _SAM_CACHE
+    with _SAM_LOCK:
+        if _SAM_CACHE is not None:
+            return _SAM_CACHE
+        import torch  # type: ignore
+        from transformers import SamModel, SamProcessor  # type: ignore
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        processor = SamProcessor.from_pretrained(SAM_MODEL_ID)
+        model = SamModel.from_pretrained(SAM_MODEL_ID).to(device)
+        model.eval()
+        _SAM_CACHE = (processor, model, device)
+        return _SAM_CACHE
+
 
 def segment_food_mask_grabcut(
     image_bgr,
     box_norm_1000: Optional[list[float]] = None,
 ):
-    """Return a boolean 2D food mask (H, W) using OpenCV GrabCut (or cloud MobileSAM)."""
+    """Return a boolean 2D food mask (H, W) using pretrained SlimSAM (GPU/cloud) or GrabCut."""
     import cv2  # type: ignore
     import numpy as np  # type: ignore
 
     h, w = image_bgr.shape[:2]
-    # Optional cloud-only MobileSAM path (disabled by default on 6 GB VRAM local host)
-    if settings.enable_cloud_sam and box_norm_1000 and len(box_norm_1000) == 4:
+    # Pretrained SlimSAM automatically on Colab GPU (or when ENABLE_CLOUD_SAM=true)
+    if _should_use_sam() and box_norm_1000 and len(box_norm_1000) == 4:
         sam_mask = _try_cloud_sam_mask(image_bgr, box_norm_1000)
         if sam_mask is not None:
             return sam_mask
@@ -75,18 +126,41 @@ def segment_food_mask_grabcut(
 
 
 def _try_cloud_sam_mask(image_bgr, box_norm_1000: list[float]):
-    """Cloud-only MobileSAM segmentation hook (never loaded unless ENABLE_CLOUD_SAM=true)."""
+    """Run cached pretrained `Zigeng/SlimSAM-uniform-50` prompted with a 2D food box."""
     try:
-        from ultralytics import SAM  # type: ignore
-        import numpy as np  # type: ignore
+        import cv2  # type: ignore
+        import torch  # type: ignore
+        from PIL import Image  # type: ignore
 
+        processor, model, device = _get_or_load_sam_model()
         h, w = image_bgr.shape[:2]
         ymin, xmin, ymax, xmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in box_norm_1000]
-        box = [xmin * w, ymin * h, xmax * w, ymax * h]
-        sam = SAM("mobile_sam.pt")
-        results = sam.predict(source=image_bgr, bboxes=[box], verbose=False)
-        if results and results[0].masks is not None and len(results[0].masks.data) > 0:
-            return results[0].masks.data[0].cpu().numpy().astype(bool)
+        x1 = max(0.0, xmin * float(w))
+        y1 = max(0.0, ymin * float(h))
+        x2 = min(float(w - 1), xmax * float(w))
+        y2 = min(float(h - 1), ymax * float(h))
+        if x2 <= x1 + 8.0 or y2 <= y1 + 8.0:
+            return None
+
+        rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        pil_img = Image.fromarray(rgb)
+        inputs = processor(
+            images=pil_img,
+            input_boxes=[[[x1, y1, x2, y2]]],
+            return_tensors="pt",
+        ).to(device)
+        with torch.no_grad():
+            outputs = model(**inputs)
+        masks = processor.image_processor.post_process_masks(
+            outputs.pred_masks.cpu(),
+            inputs["original_sizes"].cpu(),
+            inputs["reshaped_input_sizes"].cpu(),
+        )
+        best_idx = int(torch.argmax(outputs.iou_scores[0, 0]).item())
+        mask = masks[0][0, best_idx].numpy().astype(bool)
+        cov = float(mask.mean())
+        if 0.01 <= cov <= 0.92:
+            return mask
     except Exception:
         return None
     return None

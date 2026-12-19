@@ -537,3 +537,51 @@ def test_tsdf_backprojection_recovers_world_coords():
     # Pixel (u=4, v=4) is at index where xc=0, yc=0, zc=0.5 -> world=(0, 0, 0)
     assert np.any(np.all(np.abs(pts - np.array([0.0, 0.0, 0.0])) < 1e-3, axis=1))
     assert np.all(cols == np.array([200, 100, 50], dtype=np.uint8))
+
+
+def test_gemini_plate_box_2d_and_pinhole_plate_scale():
+    from app.pipeline_c.stage2_poses import estimate_scale_from_2d_plate_box
+
+    raw = json.dumps({
+        "food_label": "Cooked White Rice",
+        "estimated_weight_g": 200.0,
+        "confidence": 0.94,
+        "calories_kcal": 260.0,
+        "protein_g": 5.4,
+        "carbs_g": 56.4,
+        "fat_g": 0.6,
+        "fiber_g": 0.8,
+        "food_box_2d": [300, 320, 700, 680],
+        "plate_box_2d": [180, 200, 820, 800],
+        "container_type": "plate",
+        "reasoning": "White rice mound on 25 cm dinner plate.",
+    })
+    pred = _parse_gemini_json(raw)
+    assert pred.plate_box_2d == [180.0, 200.0, 820.0, 800.0]
+
+    # Synthetic 25 cm plate at z_colmap = 4.0 (true cm_per_unit = 10.0) + 100 distant background points
+    # Camera: 640x480, fx=fy=640, cx=320, cy=240 -> 2.5 COLMAP units @ z=4.0 spans 400 px (625 norm units in X)
+    cam = CameraIntrinsics(1, "PINHOLE", 640, 480, 640.0, 640.0, 320.0, 240.0)
+    pose = CameraPose(1, "mid.jpg", 1, (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 4.0))
+    plate_pts = [
+        [1.25 * math.cos(a), 0.7 * math.sin(a), 0.0]
+        for a in [i * (2.0 * math.pi / 32.0) for i in range(32)]
+    ]
+    # Distant background clutter spanning 200 cm (20 COLMAP units) must NOT bias pinhole plate scale
+    bg_pts = [[(i - 50) * 0.2, 8.0, 12.0] for i in range(100)]
+    all_pts = plate_pts + bg_pts
+
+    # 400 px width centered at u=320 -> u in [120, 520] -> xmin=187.5, xmax=812.5
+    plate_box = [200.0, 187.5, 800.0, 812.5]
+    meta = estimate_scale_from_2d_plate_box(
+        {1: cam},
+        {"mid.jpg": pose},
+        all_pts,
+        "mid.jpg",
+        plate_box,
+        plate_diameter_cm=25.0,
+    )
+    assert meta is not None
+    assert meta["method"] == "plate_box_anchor"
+    assert meta["samples_in_plate"] == 32
+    assert math.isclose(meta["cm_per_colmap_unit"], 10.0, rel_tol=0.02)

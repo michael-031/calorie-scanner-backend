@@ -26,6 +26,7 @@ Analyze ALL edible food items in this photo and return ONLY valid JSON with this
   "fat_g": 0.7,
   "fiber_g": 1.0,
   "food_box_2d": [220, 240, 780, 760],
+  "plate_box_2d": [120, 140, 880, 860],
   "container_type": "plate",
   "reasoning": "one concise sentence explaining visible scale cues (plate rim, utensils, hand, grain size)",
   "items": [
@@ -48,6 +49,7 @@ Analyze ALL edible food items in this photo and return ONLY valid JSON with this
 Rules:
 - Use realistic cooked/edible portion weights in grams based on visual cues (grain size, plate rim, bowl, utensils, hand).
 - `food_box_2d` is [ymin, xmin, ymax, xmax] normalized 0..1000 tightly enclosing ONLY the edible food (exclude plate rim and table background).
+- `plate_box_2d` is [ymin, xmin, ymax, xmax] normalized 0..1000 enclosing the outer rim of the plate or bowl holding the food (or null if standalone food with no plate/bowl).
 - `container_type` is one of: "plate", "bowl", "cup", "standalone".
 - `density_g_per_cm3` is typical bulk density of the food (e.g. cooked rice ~0.85, meat ~1.05, fruit ~0.85-0.95, bread ~0.35).
 - List every distinct item on a mixed plate inside `items`; top-level totals should equal the sum of `items`.
@@ -85,6 +87,7 @@ class GeminiFoodPrediction:
     reasoning: str
     density_g_per_cm3: Optional[float] = None
     food_box_2d: Optional[list[float]] = None
+    plate_box_2d: Optional[list[float]] = None
     container_type: Optional[str] = None
     items: list[GeminiFoodItem] = field(default_factory=list)
 
@@ -220,6 +223,7 @@ def _parse_gemini_json(raw_text: str) -> GeminiFoodPrediction:
         reasoning=str(data.get("reasoning") or "").strip(),
         density_g_per_cm3=_parse_density(data.get("density_g_per_cm3")),
         food_box_2d=_parse_box_2d(data.get("food_box_2d")),
+        plate_box_2d=_parse_box_2d(data.get("plate_box_2d")),
         container_type=_parse_container(data.get("container_type")),
         items=parsed_items,
     )

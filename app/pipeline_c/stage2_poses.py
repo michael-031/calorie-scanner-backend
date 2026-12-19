@@ -195,6 +195,83 @@ def estimate_scale_from_plate_rim(
     }
 
 
+def estimate_scale_from_2d_plate_box(
+    cameras: dict[int, CameraIntrinsics],
+    poses: dict[str, CameraPose],
+    points_xyz: list[list[float]],
+    image_name: str,
+    plate_box_2d: list[float],
+    plate_diameter_cm: float,
+) -> Optional[dict]:
+    """Recover metric scale via pinhole projection of Gemini's 2D plate rim bounding box.
+
+    Avoids background/table inflation of 3D `r95` by projecting only COLMAP points inside the
+    detected plate rim box `[ymin, xmin, ymax, xmax]` (0..1000 normalized) to get `z_plate`.
+    """
+    if plate_diameter_cm <= 5.0 or not plate_box_2d or len(plate_box_2d) != 4:
+        return None
+    pose = poses.get(image_name)
+    if pose is None:
+        return None
+    cam = cameras.get(pose.camera_id)
+    if cam is None:
+        return None
+
+    ymin, xmin, ymax, xmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in plate_box_2d]
+    if ymax <= ymin or xmax <= xmin:
+        return None
+
+    w_px = (xmax - xmin) * float(cam.width)
+    h_px = (ymax - ymin) * float(cam.height)
+    plate_major_px = max(w_px, h_px)
+    if plate_major_px < 20.0:
+        return None
+
+    pt_step = max(1, len(points_xyz) // 4000) if points_xyz else 1
+    sampled_pts = points_xyz[::pt_step]
+    R = pose.rotation_matrix()
+    tx, ty, tz = pose.t
+    u_min = xmin * float(cam.width)
+    u_max = xmax * float(cam.width)
+    v_min = ymin * float(cam.height)
+    v_max = ymax * float(cam.height)
+
+    zcs: list[float] = []
+    for x, y, z in sampled_pts:
+        zc = R[2][0] * x + R[2][1] * y + R[2][2] * z + tz
+        if zc <= 0.05:
+            continue
+        xc = R[0][0] * x + R[0][1] * y + R[0][2] * z + tx
+        yc = R[1][0] * x + R[1][1] * y + R[1][2] * z + ty
+        u = cam.fx * (xc / zc) + cam.cx
+        v = cam.fy * (yc / zc) + cam.cy
+        if u_min <= u <= u_max and v_min <= v <= v_max:
+            zcs.append(zc)
+
+    if len(zcs) < 6:
+        return None
+
+    zcs.sort()
+    n = len(zcs)
+    lo = int(0.25 * n)
+    hi = max(lo + 1, n - lo)
+    z_plate = float(statistics.median(zcs[lo:hi]))
+    f_eff = max(cam.fx, cam.fy, 1.0)
+    plate_diam_colmap = (plate_major_px / f_eff) * z_plate
+    if plate_diam_colmap <= 1e-5:
+        return None
+
+    cm_per_unit = plate_diameter_cm / plate_diam_colmap
+    return {
+        "method": "plate_box_anchor",
+        "plate_diameter_cm": round(plate_diameter_cm, 1),
+        "plate_major_px": round(plate_major_px, 1),
+        "z_plate_colmap": round(z_plate, 4),
+        "samples_in_plate": n,
+        "cm_per_colmap_unit": round(cm_per_unit, 6),
+    }
+
+
 def fuse_plate_and_depth_scale(
     plate_meta: Optional[dict],
     depth_meta: Optional[dict],

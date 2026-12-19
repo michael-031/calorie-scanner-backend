@@ -35,6 +35,7 @@ from app.services.storage import ephemeral_job_dir, save_eval_sample
 _CALIBRATED_METHODS = frozenset({
     "aruco_triangulation",
     "id1_card",
+    "plate_box_anchor",
     "plate_rim_anchor",
     "metric_depth_ai",
     "plate_depth_fusion",
@@ -254,6 +255,54 @@ async def run_3dgs_pipeline_job(
                         )
 
             _, gemini_pred = await asyncio.gather(_run_stage2_task(), _run_gemini_task())
+
+            # Refine scale with Gemini's 2D plate_box_2d via exact pinhole projection BEFORE Stage 3/4
+            if (
+                not use_dry_run
+                and plate_diameter_cm
+                and plate_diameter_cm > 5.0
+                and gemini_pred is not None
+                and gemini_pred.plate_box_2d
+            ):
+                scale_path = colmap_dir / "scale.json"
+                txt_dir = colmap_dir / "sparse_txt"
+                if scale_path.exists() and (txt_dir / "points3D.txt").exists():
+                    try:
+                        cur_scale = json.loads(scale_path.read_text(encoding="utf-8"))
+                        if cur_scale.get("method") not in ("aruco_triangulation", "id1_card"):
+                            from app.pipeline_c.colmap_io import parse_cameras_txt, parse_images_txt
+                            from app.pipeline_c.stage2_poses import estimate_scale_from_2d_plate_box
+                            from app.pipeline_c.stage3_gsplat import load_sparse_points_txt
+
+                            cameras = parse_cameras_txt(txt_dir / "cameras.txt")
+                            poses = parse_images_txt(txt_dir / "images.txt")
+                            pts_xyz, _ = load_sparse_points_txt(txt_dir / "points3D.txt")
+                            extracted = sorted(frames_dir.glob("frame_*.jpg"))
+                            mid_name = (
+                                extracted[len(extracted) // 2].name
+                                if extracted
+                                else (sorted(poses.keys())[len(poses) // 2] if poses else "")
+                            )
+                            if mid_name and mid_name not in poses and poses:
+                                mid_name = sorted(poses.keys())[len(poses) // 2]
+                            refined = (
+                                estimate_scale_from_2d_plate_box(
+                                    cameras,
+                                    poses,
+                                    pts_xyz,
+                                    mid_name,
+                                    gemini_pred.plate_box_2d,
+                                    plate_diameter_cm,
+                                )
+                                if mid_name
+                                else None
+                            )
+                            if refined is not None:
+                                refined["prev_method"] = cur_scale.get("method")
+                                refined["prev_cm_per_colmap_unit"] = cur_scale.get("cm_per_colmap_unit")
+                                scale_path.write_text(json.dumps(refined, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
 
             resolved_label = (
                 gemini_pred.food_label

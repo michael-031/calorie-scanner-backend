@@ -76,6 +76,13 @@ def maybe_evict_models(min_free_ram_gb: Optional[float] = None, force: bool = Fa
     except Exception:
         pass
 
+    try:
+        from app.pipeline_c.food_mask import evict_sam_model
+
+        evict_sam_model()
+    except Exception:
+        pass
+
     gc.collect()
     try:
         import torch  # type: ignore
