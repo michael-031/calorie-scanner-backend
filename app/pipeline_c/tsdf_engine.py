@@ -15,7 +15,8 @@ import argparse
 import json
 from pathlib import Path
 
-from app.pipeline_c.colmap_io import load_sparse_points_txt, parse_cameras_txt, parse_images_txt
+from app.pipeline_c.colmap_io import parse_cameras_txt, parse_images_txt
+from app.pipeline_c.stage3_gsplat import load_sparse_points_txt
 from app.pipeline_c.metric_depth import (
     collect_foreground_colmap_depths,
     predict_depth_maps_meters,

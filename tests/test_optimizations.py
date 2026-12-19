@@ -484,3 +484,24 @@ def test_aruco_detector_uses_corner_refinement_method_and_valid_hf_depth_id(tmp_
     assert detected == {}
     assert len(created_params) == 1
     assert getattr(created_params[0], "cornerRefinementMethod") == 1
+
+
+def test_all_pipeline_c_modules_import_cleanly():
+    import importlib
+
+    modules = (
+        "app.pipeline_c.colmap_io",
+        "app.pipeline_c.fast_mode",
+        "app.pipeline_c.food_mask",
+        "app.pipeline_c.metric_depth",
+        "app.pipeline_c.orchestrator",
+        "app.pipeline_c.stage1_frames",
+        "app.pipeline_c.stage2_poses",
+        "app.pipeline_c.stage3_gsplat",
+        "app.pipeline_c.stage4_volume",
+        "app.pipeline_c.tsdf_engine",
+        "app.pipeline_c.worker",
+    )
+    for mod_name in modules:
+        mod = importlib.import_module(mod_name)
+        assert mod is not None

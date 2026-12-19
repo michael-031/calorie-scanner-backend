@@ -790,14 +790,14 @@ def estimate_volume_cm3(
         pcd = o3d.geometry.PointCloud()
         pcd.points = o3d.utility.Vector3dVector(np.asarray(scaled_pts, dtype=np.float64))
         pcd.colors = o3d.utility.Vector3dVector(np.asarray(raw_colors, dtype=np.float64) / 255.0)
-        pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
+        pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=12, std_ratio=3.0)
 
         clean_pts = np.asarray(pcd.points)
         clean_cols = np.asarray(pcd.colors)
         med_center = np.median(clean_pts, axis=0)
         dists = np.linalg.norm(clean_pts - med_center, axis=1)
-        r80 = float(np.percentile(dists, 80))
-        central_idx = np.nonzero(dists <= max(r80, 5.0))[0].tolist()
+        r95 = float(np.percentile(dists, 95))
+        central_idx = np.nonzero(dists <= max(r95, 30.0))[0].tolist()
         plane_fit_pcd = pcd.select_by_index(central_idx) if len(central_idx) >= 20 else pcd
 
         plane_model, _ = plane_fit_pcd.segment_plane(
@@ -877,8 +877,10 @@ def estimate_volume_cm3(
             food_pts, plane, voxel_size_cm=voxel_size_cm
         )
         if len(food_pts) >= 4:
-            hull = trimesh.Trimesh(vertices=np.asarray(food_pts)).convex_hull
-            convex_hull_cm3 = round(float(abs(hull.volume)), 2)
+            pts_arr = np.asarray(food_pts, dtype=np.float64)
+            if int(np.linalg.matrix_rank(pts_arr - pts_arr[0])) >= 3:
+                hull = trimesh.Trimesh(vertices=pts_arr).convex_hull
+                convex_hull_cm3 = round(float(abs(hull.volume)), 2)
         method = "open3d_multicluster_p92_voxel"
     except ImportError:
         above_plane, plane = remove_dominant_plane_ransac(scaled_pts, distance_threshold_cm=0.25)
