@@ -431,6 +431,8 @@ async def run_3dgs_pipeline_job(
                             str(colmap_dir / "scale.json"),
                             "--out-npz",
                             str(cloud_path),
+                            "--max-keyframes",
+                            str(min(36, max(24, settings.max_frames // 2))),
                         ],
                     )
                 else:
