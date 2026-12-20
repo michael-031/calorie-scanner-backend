@@ -399,7 +399,7 @@ def run_colmap_sparse(
     else:
         is_headless_linux = os.name != "nt" and not os.environ.get("DISPLAY")
         use_gpu = "0" if is_headless_linux else "1"
-    num_threads = str(min(4, max(1, os.cpu_count() or 2)))
+    num_threads = str(min(8, max(1, os.cpu_count() or 2)))
 
     colmap_env = os.environ.copy()
     if os.name != "nt" and not os.environ.get("DISPLAY"):
@@ -421,9 +421,12 @@ def run_colmap_sparse(
             str(max_features),
             "--SiftExtraction.use_gpu",
             use_gpu,
+            "--SiftExtraction.num_threads",
+            num_threads,
         ],
         check=True,
         env=colmap_env,
+        timeout=180,
     )
 
     subprocess.run(
@@ -435,7 +438,7 @@ def run_colmap_sparse(
             "--database_path",
             str(db_path),
             "--SequentialMatching.overlap",
-            "8",
+            "5",
             "--SequentialMatching.loop_detection",
             "0",
             "--SiftMatching.use_gpu",
@@ -445,6 +448,7 @@ def run_colmap_sparse(
         ],
         check=True,
         env=colmap_env,
+        timeout=180,
     )
 
     subprocess.run(
@@ -455,6 +459,8 @@ def run_colmap_sparse(
             "42",
             "--Mapper.num_threads",
             num_threads,
+            "--Mapper.ba_global_max_num_iterations",
+            "25",
             "--database_path",
             str(db_path),
             "--image_path",
@@ -464,6 +470,7 @@ def run_colmap_sparse(
         ],
         check=True,
         env=colmap_env,
+        timeout=240,
     )
 
     model_dir = sparse_dir / "0"
@@ -485,6 +492,7 @@ def run_colmap_sparse(
         ],
         check=True,
         env=colmap_env,
+        timeout=60,
     )
 
     cameras = parse_cameras_txt(txt_dir / "cameras.txt")
