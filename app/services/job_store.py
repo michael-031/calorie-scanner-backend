@@ -2,13 +2,49 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
+import threading
 from datetime import datetime, timezone
 from typing import Optional
 
+from app.config import settings
 from app.schemas import JobStatus, NutritionEstimate, PipelineStage, ScanJob, ScanMode, TraceSpan
 from app.services.db import get_connection
 from app.services.mesh_codec import decode_twin_mesh_bin, encode_twin_mesh_bin
+
+_HOT_LOCK = threading.Lock()
+_HOT_JOBS: OrderedDict[tuple[str, str], ScanJob] = OrderedDict()
+_HOT_MAX_SIZE = 8
+
+
+def clear_hot_jobs_cache() -> None:
+    """Clear in-memory hot job cache (useful for tests/reset)."""
+    with _HOT_LOCK:
+        _HOT_JOBS.clear()
+
+
+def _hot_key(job_id: str) -> tuple[str, str]:
+    return (str(settings.db_path), job_id)
+
+
+def _hot_put(job: ScanJob) -> None:
+    key = _hot_key(job.job_id)
+    with _HOT_LOCK:
+        _HOT_JOBS[key] = job
+        _HOT_JOBS.move_to_end(key)
+        while len(_HOT_JOBS) > _HOT_MAX_SIZE:
+            _HOT_JOBS.popitem(last=False)
+
+
+def _hot_get(job_id: str) -> Optional[ScanJob]:
+    key = _hot_key(job_id)
+    with _HOT_LOCK:
+        cached = _HOT_JOBS.get(key)
+        if cached is not None:
+            _HOT_JOBS.move_to_end(key)
+            return cached
+    return None
 
 
 def _compact_job_for_storage(job: ScanJob) -> ScanJob:
@@ -68,6 +104,7 @@ def create_job(job_id: str, mode: ScanMode, dry_run: bool, trace_id: str = "") -
 def save_job(job: ScanJob) -> None:
     job.updated_at = datetime.now(timezone.utc)
     stored = _compact_job_for_storage(job)
+    _hot_put(stored)
     payload_json = stored.model_dump_json(exclude_none=True)
     conn = get_connection()
     with conn:
@@ -100,7 +137,10 @@ def get_job(job_id: str) -> Optional[ScanJob]:
 
 
 def get_job_with_mesh_format(job_id: str, mesh_format: str = "json") -> Optional[ScanJob]:
-    """Return job, keeping JSON default compatible while serving opt-in `?mesh_format=bin`."""
+    """Return job, checking hot LRU cache first, serving JSON or compact `?mesh_format=bin`."""
+    cached = _hot_get(job_id)
+    if cached is not None:
+        return _inflate_job_for_format(cached.model_copy(), mesh_format=mesh_format)
     conn = get_connection()
     row = conn.execute(
         "SELECT payload_json FROM scan_jobs WHERE job_id = ?",
@@ -109,6 +149,7 @@ def get_job_with_mesh_format(job_id: str, mesh_format: str = "json") -> Optional
     if row is None:
         return None
     job = ScanJob.model_validate(json.loads(row["payload_json"]))
+    _hot_put(job)
     return _inflate_job_for_format(job, mesh_format=mesh_format)
 
 
@@ -119,17 +160,21 @@ def update_job_stage(
     stage: PipelineStage,
     progress_pct: int,
     result: Optional[NutritionEstimate] = None,
+    partial_result: Optional[NutritionEstimate] = None,
     error: Optional[str] = None,
     spans: Optional[list[TraceSpan]] = None,
 ) -> Optional[ScanJob]:
-    job = get_job(job_id)
+    job = get_job_with_mesh_format(job_id, mesh_format="bin")
     if job is None:
         return None
     job.status = status
     job.stage = stage
     job.progress_pct = progress_pct
+    if partial_result is not None and result is None:
+        job.partial_result = partial_result
     if result is not None:
         job.result = result
+        job.partial_result = None
     if error is not None:
         job.error = error
     if spans is not None:

@@ -99,6 +99,123 @@ def select_sharp_keyframes(frame_paths: list[Path], target_count: int = 30) -> l
     return selected
 
 
+def _extract_frames_fast_stream(
+    video_path: Path,
+    out_dir: Path,
+    max_frames: int,
+    max_height: int,
+) -> FrameExtractionSummary | None:
+    """Single-pass in-memory frame decode + 160px luma blur selection via PyAV or OpenCV (SPD-03).
+
+    Writes ONLY the final sharp `max_frames` JPEGs to disk (zero oversampled JPEG write/unlink/rename).
+    """
+    try:
+        import cv2  # type: ignore
+    except ImportError:
+        return None
+
+    candidates: list[tuple[float, object]] = []
+    duration_s = 0.0
+
+    # Prefer PyAV (BSD-3) for fast direct demux/decode when installed
+    decoded_via_av = False
+    try:
+        import av  # type: ignore
+
+        with av.open(str(video_path)) as container:
+            v_stream = container.streams.video[0]
+            total_frames = int(v_stream.frames or 0)
+            if v_stream.duration and v_stream.time_base:
+                duration_s = float(v_stream.duration * v_stream.time_base)
+            elif container.duration:
+                duration_s = float(container.duration) / 1_000_000.0
+            raw_cap = max(max_frames, int(round(max_frames * 1.6)))
+            stride = max(1, total_frames // raw_cap) if total_frames > raw_cap else 1
+            for idx, frame in enumerate(container.decode(video=0)):
+                if idx % stride != 0:
+                    continue
+                bgr = frame.to_ndarray(format="bgr24")
+                h, w = bgr.shape[:2]
+                if h > max_height:
+                    scale = max_height / float(h)
+                    nw = max(2, int(round(w * scale)) & ~1)
+                    bgr = cv2.resize(bgr, (nw, max_height), interpolation=cv2.INTER_AREA)
+                # Fast blur score on 160px grayscale thumbnail (~0.1 ms)
+                th = 160
+                tw = max(16, int(round(bgr.shape[1] * (th / float(bgr.shape[0])))))
+                thumb = cv2.cvtColor(cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+                score = float(cv2.Laplacian(thumb, cv2.CV_64F).var())
+                candidates.append((score, bgr))
+            decoded_via_av = True
+    except Exception:
+        candidates.clear()
+
+    if not decoded_via_av:
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            return None
+        try:
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            if total_frames > 0 and fps > 0:
+                duration_s = total_frames / fps
+            raw_cap = max(max_frames, int(round(max_frames * 1.6)))
+            stride = max(1, total_frames // raw_cap) if total_frames > raw_cap else 1
+            idx = 0
+            while True:
+                ok = cap.grab()
+                if not ok:
+                    break
+                if idx % stride == 0:
+                    ok2, bgr = cap.retrieve()
+                    if ok2 and bgr is not None:
+                        h, w = bgr.shape[:2]
+                        if h > max_height:
+                            scale = max_height / float(h)
+                            nw = max(2, int(round(w * scale)) & ~1)
+                            bgr = cv2.resize(bgr, (nw, max_height), interpolation=cv2.INTER_AREA)
+                        th = 160
+                        tw = max(16, int(round(bgr.shape[1] * (th / float(bgr.shape[0])))))
+                        thumb = cv2.cvtColor(
+                            cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY
+                        )
+                        score = float(cv2.Laplacian(thumb, cv2.CV_64F).var())
+                        candidates.append((score, bgr))
+                idx += 1
+        finally:
+            cap.release()
+
+    if len(candidates) < 8:
+        return None
+
+    # Pick sharpest frame per temporal bucket
+    if len(candidates) > max_frames:
+        bucket_size = len(candidates) / float(max_frames)
+        chosen: list[object] = []
+        for i in range(max_frames):
+            lo = int(round(i * bucket_size))
+            hi = max(lo + 1, int(round((i + 1) * bucket_size)))
+            best = max(candidates[lo:hi], key=lambda item: item[0])
+            chosen.append(best[1])
+    else:
+        chosen = [c[1] for c in candidates]
+
+    out_w, out_h = 0, 0
+    for idx, bgr in enumerate(chosen, start=1):
+        out_h, out_w = bgr.shape[:2]
+        cv2.imwrite(str(out_dir / f"frame_{idx:04d}.jpg"), bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+
+    summary = FrameExtractionSummary(
+        frame_count=len(chosen),
+        width=int(out_w),
+        height=int(out_h),
+        source_duration_s=round(max(duration_s, 0.5), 2),
+        out_dir=str(out_dir),
+    )
+    (out_dir / "frames_meta.json").write_text(json.dumps(asdict(summary), indent=2), encoding="utf-8")
+    return summary
+
+
 def extract_frames(
     video_path: Path,
     out_dir: Path,
@@ -108,14 +225,18 @@ def extract_frames(
     if not video_path.exists():
         raise FileNotFoundError(f"Input video not found: {video_path}")
 
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise RuntimeError("FFmpeg not found on PATH. Install FFmpeg before running Stage 1.")
-
     out_dir.mkdir(parents=True, exist_ok=True)
     # Clean stale frames if re-running in the same folder
     for old in out_dir.glob("frame_*.jpg"):
         old.unlink()
+
+    fast_summary = _extract_frames_fast_stream(video_path, out_dir, max_frames, max_height)
+    if fast_summary is not None:
+        return fast_summary
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg not found on PATH. Install FFmpeg before running Stage 1.")
 
     duration = _probe_duration_seconds(video_path)
     # Oversample slightly (1.5x) when OpenCV is available so blur filter can pick the sharpest frames

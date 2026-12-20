@@ -186,6 +186,48 @@ async def scan_3dgs_video(
     return job
 
 
+@router.post("/3dgs/frames", response_model=ScanJob)
+async def scan_3dgs_frames(
+    background_tasks: BackgroundTasks,
+    frames: list[UploadFile] = File(...),
+    food_label: Optional[str] = Form(default=None),
+    reference_cm: float = Form(default=5.0),
+    plate_diameter_cm: Optional[float] = Form(default=None),
+    container_type: str = Form(default="plate"),
+    engine: Optional[str] = Form(default=None),
+    x_gemini_key: Optional[str] = Header(default=None, alias="X-Gemini-Key"),
+) -> ScanJob:
+    """Fast Keyframe Upload Mode (SPD-03): accepts pre-extracted keyframes and skips Stage 1 decode."""
+    if len(frames) < 4:
+        raise HTTPException(status_code=400, detail="At least 4 keyframes are required for 3D reconstruction.")
+    job_id = uuid.uuid4().hex[:12]
+    trace_id = get_trace_id()
+    job = create_job(job_id, mode=ScanMode.THREE_DGS, dry_run=settings.dry_run_mode, trace_id=trace_id)
+
+    scratch_root = settings.scratch_dir if settings.scratch_dir is not None else settings.runs_dir
+    frames_dir = scratch_root / f".tmp_frames_{job_id}"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    for idx, up in enumerate(frames[: settings.max_frames], start=1):
+        dst = frames_dir / f"frame_{idx:04d}.jpg"
+        await stream_upload_to_file(up, dst)
+
+    dummy_video = frames_dir / "orbit.mp4"
+    background_tasks.add_task(
+        run_3dgs_pipeline_job,
+        job_id=job_id,
+        video_path=dummy_video,
+        food_label=food_label,
+        reference_cm=reference_cm,
+        trace_id=trace_id,
+        gemini_api_key=x_gemini_key,
+        plate_diameter_cm=plate_diameter_cm,
+        container_type=container_type,
+        engine=engine,
+        pre_extracted_frames_dir=frames_dir,
+    )
+    return job
+
+
 @router.get("/{job_id}", response_model=ScanJob)
 async def get_scan_job(
     job_id: str,

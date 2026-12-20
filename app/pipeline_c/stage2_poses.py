@@ -375,6 +375,282 @@ def detect_aruco_corners_in_folder(
     return detected
 
 
+def _prepare_sfm_image_subset(images_dir: Path, work_dir: Path, sfm_max_frames: int) -> Path:
+    """Subsample evenly spaced sharp frames for SfM (always keeping frame 0 for Gemini alignment)."""
+    all_imgs = sorted(images_dir.glob("*.jpg"))
+    if sfm_max_frames <= 0 or len(all_imgs) <= sfm_max_frames:
+        return images_dir
+    subset_dir = work_dir / "sfm_subset"
+    subset_dir.mkdir(parents=True, exist_ok=True)
+    for old in subset_dir.glob("*.jpg"):
+        old.unlink()
+    n = len(all_imgs)
+    # Evenly spaced indices always including index 0
+    indices = sorted({int(round(i * (n - 1) / float(max(sfm_max_frames - 1, 1)))) for i in range(sfm_max_frames)})
+    for idx in indices:
+        src = all_imgs[idx]
+        dst = subset_dir / src.name
+        try:
+            dst.symlink_to(src.resolve())
+        except OSError:
+            shutil.copy2(src, dst)
+    return subset_dir
+
+
+def _finalize_scale_json(
+    images_dir: Path,
+    work_dir: Path,
+    txt_dir: Path,
+    *,
+    reference_cm: float,
+    marker_id: int,
+    plate_diameter_cm: Optional[float],
+    sfm_backend_used: str = "colmap_cli",
+) -> None:
+    cameras = parse_cameras_txt(txt_dir / "cameras.txt")
+    poses = parse_images_txt(txt_dir / "images.txt")
+    marker_obs = detect_aruco_corners_in_folder(images_dir, target_marker_id=marker_id)
+    scale_meta = estimate_scale_from_aruco_observations(
+        cameras,
+        poses,
+        marker_obs,
+        reference_cm=reference_cm,
+        marker_id=marker_id,
+    )
+    if scale_meta.get("method") != "aruco_triangulation":
+        points3d_path = txt_dir / "points3D.txt"
+        if points3d_path.exists():
+            try:
+                pts_xyz, _ = load_sparse_points_txt(points3d_path)
+                depth_meta = recover_zero_card_metric_scale(images_dir, cameras, poses, pts_xyz)
+                plate_meta = (
+                    estimate_scale_from_plate_rim(pts_xyz, plate_diameter_cm)
+                    if (plate_diameter_cm and plate_diameter_cm > 5.0)
+                    else None
+                )
+                fused = fuse_plate_and_depth_scale(plate_meta, depth_meta)
+                if fused is not None:
+                    scale_meta = fused
+            except Exception as exc:
+                scale_meta["zero_card_error"] = str(exc)
+    scale_meta["sfm_backend"] = sfm_backend_used
+    (work_dir / "scale.json").write_text(json.dumps(scale_meta, indent=2), encoding="utf-8")
+
+
+_GPU_SFM_LOCK = None
+_GPU_SFM_CACHE: Optional[tuple[object, object, str]] = None
+
+
+def _get_gpu_sfm_models():
+    """Load and cache commercial-safe GPU feature extractor + LightGlue matcher (SPD-02b)."""
+    global _GPU_SFM_CACHE, _GPU_SFM_LOCK
+    import threading
+
+    if _GPU_SFM_LOCK is None:
+        _GPU_SFM_LOCK = threading.Lock()
+    if _GPU_SFM_CACHE is not None:
+        return _GPU_SFM_CACHE
+    with _GPU_SFM_LOCK:
+        if _GPU_SFM_CACHE is not None:
+            return _GPU_SFM_CACHE
+        import kornia.feature as KF  # type: ignore
+        import torch  # type: ignore
+
+        device = "cuda"
+        # Prefer ALIKED (BSD-3) + LightGlue(aliked, Apache-2.0); fallback to DISK (Apache-2.0) + LightGlue(disk)
+        if hasattr(KF, "ALIKED"):
+            extractor = KF.ALIKED(max_num_keypoints=1280).eval().to(device)
+            matcher = KF.LightGlue("aliked").eval().to(device)
+            name = "aliked_lightglue"
+        else:
+            extractor = KF.DISK.from_pretrained("depth").eval().to(device)
+            matcher = KF.LightGlue("disk").eval().to(device)
+            name = "disk_lightglue"
+        _GPU_SFM_CACHE = (extractor, matcher, name)
+        return _GPU_SFM_CACHE
+
+
+def evict_gpu_sfm_models() -> None:
+    """Release cached GPU SfM models under memory pressure."""
+    global _GPU_SFM_CACHE
+    _GPU_SFM_CACHE = None
+
+
+def _choose_pycolmap_db_path(work_dir: Path) -> tuple[Path, bool]:
+    """Use `/dev/shm` RAM disk when >= 256 MB is free; always clean up in `finally`."""
+    shm = Path("/dev/shm")
+    if os.name != "nt" and shm.exists():
+        try:
+            if shutil.disk_usage(shm).free >= 256 * 1024 * 1024:
+                return shm / f"calscan_sfm_{work_dir.name}_{os.getpid()}.db", True
+        except OSError:
+            pass
+    return work_dir / "database.db", False
+
+
+def run_gpu_pycolmap_sparse(
+    sfm_images_dir: Path,
+    work_dir: Path,
+    *,
+    reference_cm: float = 5.0,
+    marker_id: int = 0,
+    plate_diameter_cm: Optional[float] = None,
+) -> Optional[Path]:
+    """Fast GPU SfM: Kornia ALIKED/DISK + LightGlue (CUDA FP16) + in-process pycolmap (SPD-02b).
+
+    Returns `model_dir` on success, or `None` to fall back cleanly to CLI COLMAP.
+    """
+    from app.config import settings
+
+    if settings.sfm_backend.strip().lower() == "colmap":
+        return None
+    try:
+        import cv2  # type: ignore
+        import numpy as np  # type: ignore
+        import pycolmap  # type: ignore
+        import torch  # type: ignore
+
+        if not torch.cuda.is_available():
+            return None
+        extractor, matcher, algo_name = _get_gpu_sfm_models()
+    except Exception:
+        return None
+
+    img_paths = sorted(sfm_images_dir.glob("*.jpg"))
+    if len(img_paths) < 4:
+        return None
+
+    db_path, is_shm = _choose_pycolmap_db_path(work_dir)
+    if db_path.exists():
+        try:
+            db_path.unlink()
+        except OSError:
+            pass
+
+    sparse_dir = work_dir / "sparse"
+    sparse_dir.mkdir(parents=True, exist_ok=True)
+    txt_dir = work_dir / "sparse_txt"
+    txt_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        first = cv2.imread(str(img_paths[0]))
+        if first is None:
+            return None
+        h, w = first.shape[:2]
+        focal = 1.2 * float(max(w, h))
+
+        feats: list[tuple[object, object, object]] = []
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+            for p in img_paths:
+                bgr = cv2.imread(str(p))
+                if bgr is None:
+                    return None
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                ten = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).float().div_(255.0).to("cuda")
+                out = extractor(ten)
+                if isinstance(out, list):
+                    kp = out[0].keypoints.float()
+                    desc = out[0].descriptors.float()
+                elif isinstance(out, dict):
+                    kp = out["keypoints"][0].float()
+                    desc = out["descriptors"][0].float()
+                else:
+                    return None
+                feats.append((kp, desc, torch.tensor([w, h], device="cuda", dtype=torch.float32)))
+
+            # Build sequential + loop-closure match pairs
+            n = len(img_paths)
+            pairs: list[tuple[int, int]] = []
+            for i in range(n):
+                for off in (1, 2, 3):
+                    j = i + off
+                    if j < n:
+                        pairs.append((i, j))
+            if n >= 6:
+                pairs.extend([(0, n - 1), (0, n - 2), (1, n - 1)])
+
+            pair_matches: dict[tuple[int, int], object] = {}
+            for i, j in pairs:
+                kp0, desc0, sz0 = feats[i]
+                kp1, desc1, sz1 = feats[j]
+                if len(kp0) < 16 or len(kp1) < 16:
+                    continue
+                res = matcher(
+                    {
+                        "image0": {"keypoints": kp0.unsqueeze(0), "descriptors": desc0.unsqueeze(0), "image_size": sz0.unsqueeze(0)},
+                        "image1": {"keypoints": kp1.unsqueeze(0), "descriptors": desc1.unsqueeze(0), "image_size": sz1.unsqueeze(0)},
+                    }
+                )
+                m = res["matches"][0]
+                if len(m) >= 15:
+                    pair_matches[(i, j)] = m.detach().cpu().numpy().astype(np.uint32)
+
+        if len(pair_matches) < max(3, n // 2):
+            return None
+
+        # Write features & two-view verified matches to pycolmap.Database
+        db = pycolmap.Database(str(db_path))
+        cam_id = db.add_camera(
+            pycolmap.Camera(
+                model="SIMPLE_RADIAL",
+                width=w,
+                height=h,
+                params=[focal, w / 2.0, h / 2.0, 0.0],
+            )
+        )
+        img_ids: list[int] = []
+        for p, (kp, _desc, _sz) in zip(img_paths, feats):
+            iid = db.add_image(pycolmap.Image(name=p.name, camera_id=cam_id))
+            img_ids.append(iid)
+            kp_np = kp.detach().cpu().numpy().astype(np.float32)
+            db.add_keypoints(iid, kp_np)
+
+        for (i, j), m_np in pair_matches.items():
+            db.add_matches(img_ids[i], img_ids[j], m_np)
+        db.commit()
+        db.close()
+
+        pycolmap.verify_matches(str(db_path), str(db_path)) if hasattr(pycolmap, "verify_matches") else None
+        opts = pycolmap.IncrementalPipelineOptions()
+        if hasattr(opts, "ba_global_max_num_iterations"):
+            opts.ba_global_max_num_iterations = 20
+        reconstructions = pycolmap.incremental_mapping(
+            str(db_path),
+            str(sfm_images_dir),
+            str(sparse_dir),
+            options=opts,
+        )
+        if not reconstructions:
+            return None
+
+        best_rec = max(reconstructions.values(), key=lambda r: r.num_reg_images())
+        if best_rec.num_reg_images() < max(4, int(n * 0.55)):
+            return None
+
+        model_dir = sparse_dir / "0"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        best_rec.write(str(model_dir))
+        best_rec.write_text(str(txt_dir))
+        _finalize_scale_json(
+            sfm_images_dir,
+            work_dir,
+            txt_dir,
+            reference_cm=reference_cm,
+            marker_id=marker_id,
+            plate_diameter_cm=plate_diameter_cm,
+            sfm_backend_used=f"pycolmap_{algo_name}",
+        )
+        return model_dir
+    except Exception:
+        return None
+    finally:
+        if is_shm and db_path.exists():
+            try:
+                db_path.unlink()
+            except OSError:
+                pass
+
+
 def run_colmap_sparse(
     images_dir: Path,
     work_dir: Path,
@@ -382,12 +658,30 @@ def run_colmap_sparse(
     reference_cm: float = 5.0,
     marker_id: int = 0,
     plate_diameter_cm: Optional[float] = None,
+    sfm_max_frames: Optional[int] = None,
 ) -> Path:
+    from app.config import settings
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    eff_sfm_frames = sfm_max_frames if sfm_max_frames is not None else settings.sfm_max_frames
+    sfm_images_dir = _prepare_sfm_image_subset(images_dir, work_dir, eff_sfm_frames)
+
+    # Phase 2 GPU fast path (Kornia ALIKED/DISK + LightGlue + pycolmap on /dev/shm)
+    gpu_model = run_gpu_pycolmap_sparse(
+        sfm_images_dir,
+        work_dir,
+        reference_cm=reference_cm,
+        marker_id=marker_id,
+        plate_diameter_cm=plate_diameter_cm,
+    )
+    if gpu_model is not None:
+        return gpu_model
+
     colmap = shutil.which("colmap")
     if not colmap:
         raise RuntimeError("COLMAP not found on PATH. Run on Google Colab Pro or install COLMAP.")
 
-    work_dir.mkdir(parents=True, exist_ok=True)
+    eff_features = min(max_features, settings.sfm_max_features) if settings.sfm_max_features > 0 else max_features
     db_path = work_dir / "database.db"
     sparse_dir = work_dir / "sparse"
     sparse_dir.mkdir(parents=True, exist_ok=True)
@@ -414,11 +708,11 @@ def run_colmap_sparse(
             "--database_path",
             str(db_path),
             "--image_path",
-            str(images_dir),
+            str(sfm_images_dir),
             "--ImageReader.single_camera",
             "1",
             "--SiftExtraction.max_num_features",
-            str(max_features),
+            str(eff_features),
             "--SiftExtraction.use_gpu",
             use_gpu,
             "--SiftExtraction.num_threads",
@@ -438,7 +732,7 @@ def run_colmap_sparse(
             "--database_path",
             str(db_path),
             "--SequentialMatching.overlap",
-            "5",
+            "4",
             "--SequentialMatching.loop_detection",
             "0",
             "--SiftMatching.use_gpu",
@@ -464,7 +758,7 @@ def run_colmap_sparse(
             "--database_path",
             str(db_path),
             "--image_path",
-            str(images_dir),
+            str(sfm_images_dir),
             "--output_path",
             str(sparse_dir),
         ],
@@ -495,35 +789,15 @@ def run_colmap_sparse(
         timeout=60,
     )
 
-    cameras = parse_cameras_txt(txt_dir / "cameras.txt")
-    poses = parse_images_txt(txt_dir / "images.txt")
-    marker_obs = detect_aruco_corners_in_folder(images_dir, target_marker_id=marker_id)
-    scale_meta = estimate_scale_from_aruco_observations(
-        cameras,
-        poses,
-        marker_obs,
+    _finalize_scale_json(
+        sfm_images_dir,
+        work_dir,
+        txt_dir,
         reference_cm=reference_cm,
         marker_id=marker_id,
+        plate_diameter_cm=plate_diameter_cm,
+        sfm_backend_used="colmap_cli",
     )
-    # Tier 2 zero-card metric scale (plate-rim anchor fused with Apache-2.0 DAv2-Small depth)
-    if scale_meta.get("method") != "aruco_triangulation":
-        points3d_path = txt_dir / "points3D.txt"
-        if points3d_path.exists():
-            try:
-                pts_xyz, _ = load_sparse_points_txt(points3d_path)
-                depth_meta = recover_zero_card_metric_scale(images_dir, cameras, poses, pts_xyz)
-                plate_meta = (
-                    estimate_scale_from_plate_rim(pts_xyz, plate_diameter_cm)
-                    if (plate_diameter_cm and plate_diameter_cm > 5.0)
-                    else None
-                )
-                fused = fuse_plate_and_depth_scale(plate_meta, depth_meta)
-                if fused is not None:
-                    scale_meta = fused
-            except Exception as exc:
-                scale_meta["zero_card_error"] = str(exc)
-
-    (work_dir / "scale.json").write_text(json.dumps(scale_meta, indent=2), encoding="utf-8")
     return model_dir
 
 

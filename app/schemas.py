@@ -111,6 +111,7 @@ class ScanJob(BaseModel):
     created_at: datetime
     updated_at: datetime
     spans: list[TraceSpan] = Field(default_factory=list)
+    partial_result: Optional[NutritionEstimate] = None
     result: Optional[NutritionEstimate] = None
     error: Optional[str] = None
 

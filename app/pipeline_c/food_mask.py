@@ -166,10 +166,14 @@ def _try_cloud_sam_mask(image_bgr, box_norm_1000: list[float]):
             input_boxes=[[[x1, y1, x2, y2]]],
             return_tensors="pt",
         ).to(device)
-        with torch.no_grad():
-            outputs = model(**inputs)
+        with torch.inference_mode():
+            if device == "cuda":
+                with torch.autocast("cuda", dtype=torch.float16):
+                    outputs = model(**inputs)
+            else:
+                outputs = model(**inputs)
         masks = processor.image_processor.post_process_masks(
-            outputs.pred_masks.cpu(),
+            outputs.pred_masks.float().cpu(),
             inputs["original_sizes"].cpu(),
             inputs["reshaped_input_sizes"].cpu(),
         )

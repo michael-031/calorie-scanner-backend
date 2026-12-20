@@ -83,6 +83,13 @@ def maybe_evict_models(min_free_ram_gb: Optional[float] = None, force: bool = Fa
     except Exception:
         pass
 
+    try:
+        from app.pipeline_c.stage2_poses import evict_gpu_sfm_models
+
+        evict_gpu_sfm_models()
+    except Exception:
+        pass
+
     gc.collect()
     try:
         import torch  # type: ignore

@@ -42,6 +42,10 @@ class Settings(BaseSettings):
     max_gaussians: int = 200_000
     colmap_max_features: int = 2048
     default_3d_engine: str = "auto"  # auto | tsdf | gsplat
+    pipeline_exec_mode: str = "inprocess"  # inprocess | subprocess
+    sfm_max_frames: int = 18
+    sfm_max_features: int = 1280
+    sfm_backend: str = "auto"  # auto | gpu_pycolmap | colmap
     worker_mode: str = "inline"  # inline | process
     enable_cloud_sam: bool = False
     min_free_ram_gb: float = 2.5

@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.routes_barcode import router as barcode_router
@@ -41,6 +42,7 @@ app = FastAPI(
 )
 
 app.add_middleware(ObservabilityMiddleware)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 # Optional per-device token authentication when API_AUTH_TOKEN is configured (Phase 3 security)
 @app.middleware("http")
@@ -81,6 +83,15 @@ def _has_module(name: str) -> bool:
     return importlib.util.find_spec(name) is not None
 
 
+def _has_open3d_cuda() -> bool:
+    try:
+        import open3d as o3d  # type: ignore
+
+        return bool(hasattr(o3d, "core") and o3d.core.cuda.is_available())
+    except Exception:
+        return False
+
+
 @app.get("/health", response_model=HealthResponse)
 async def health_check() -> HealthResponse:
     return HealthResponse(
@@ -88,16 +99,22 @@ async def health_check() -> HealthResponse:
         dry_run_mode=settings.dry_run_mode,
         hardware_profile=(
             f"max {settings.max_frames} frames @ {settings.max_frame_height}p | "
-            f"engine={settings.default_3d_engine} | {settings.gsplat_iterations} iters | <= {settings.max_gaussians:,} Gaussians"
+            f"sfm={settings.sfm_max_frames}f/{settings.sfm_max_features} | "
+            f"engine={settings.default_3d_engine} ({settings.pipeline_exec_mode}) | "
+            f"{settings.gsplat_iterations} iters | <= {settings.max_gaussians:,} Gaussians"
         ),
         capabilities={
             "gemini_vision": bool(settings.gemini_api_key.strip()),
             "ffmpeg": shutil.which("ffmpeg") is not None,
             "colmap": shutil.which("colmap") is not None,
             "pycolmap": _has_module("pycolmap"),
+            "kornia": _has_module("kornia"),
+            "av": _has_module("av"),
+            "scipy": _has_module("scipy"),
             "torch": _has_module("torch"),
             "gsplat": _has_module("gsplat"),
             "open3d": _has_module("open3d"),
+            "open3d_cuda": _has_open3d_cuda(),
             "numpy": _has_module("numpy"),
             "rapidocr": _has_module("rapidocr_onnxruntime"),
             "ultralytics": _has_module("ultralytics"),

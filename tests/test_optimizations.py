@@ -611,3 +611,74 @@ def test_multiword_milk_dish_not_overwritten_as_whole_milk_and_highres_mesh():
     assert len(mesh["vertices"]) > 800
     n_verts = len(mesh["vertices"])
     assert all(0 <= i < n_verts for tri in mesh["faces"] for i in tri)
+
+
+def test_speed_v1_1_health_capabilities_hot_cache_partial_result_and_frames_endpoint(client):
+    import base64
+
+    from app.schemas import JobStatus, MacroBreakdown, NutritionEstimate, PipelineStage, ScanMode
+    from app.services.job_store import (
+        clear_hot_jobs_cache,
+        create_job,
+        get_job_with_mesh_format,
+        update_job_stage,
+    )
+
+    # Phase 0 capability probes present on /health
+    health = client.get("/health").json()
+    for cap in ("open3d_cuda", "kornia", "av", "scipy", "pycolmap"):
+        assert cap in health["capabilities"]
+    assert "sfm=" in health["hardware_profile"]
+
+    # Hot job cache + progressive partial_result lifecycle (cleared when final result lands)
+    clear_hot_jobs_cache()
+    create_job("prog01", mode=ScanMode.THREE_DGS, dry_run=True)
+    preview = NutritionEstimate(
+        food_label="Cooked White Rice",
+        confidence=0.92,
+        estimated_weight_g=210.0,
+        macros=MacroBreakdown(calories_kcal=273.0, protein_g=5.7, carbs_g=59.2, fat_g=0.6, fiber_g=0.8),
+        source="Gemini Vision Preview · Refining in 3D…",
+    )
+    update_job_stage(
+        "prog01",
+        status=JobStatus.RUNNING,
+        stage=PipelineStage.COLMAP_POSES,
+        progress_pct=45,
+        partial_result=preview,
+    )
+    mid_job = get_job_with_mesh_format("prog01", mesh_format="bin")
+    assert mid_job is not None
+    assert mid_job.partial_result is not None
+    assert mid_job.partial_result.food_label == "Cooked White Rice"
+    assert mid_job.result is None
+
+    final_est = preview.model_copy(update={"estimated_weight_g": 195.0, "source": "3D (tsdf)"})
+    update_job_stage(
+        "prog01",
+        status=JobStatus.COMPLETED,
+        stage=PipelineStage.DONE,
+        progress_pct=100,
+        result=final_est,
+    )
+    done_job = get_job_with_mesh_format("prog01", mesh_format="bin")
+    assert done_job is not None
+    assert done_job.partial_result is None
+    assert done_job.result is not None and done_job.result.estimated_weight_g == 195.0
+
+    # TwinMeshBin uses RFC 1950 zlib header (0x78) compatible with WebView DecompressionStream('deflate')
+    mesh_b64 = encode_twin_mesh_bin(
+        TwinMesh(vertices=[[0.0, 0.0, 0.0, 240, 235, 220], [1.0, 0.0, 0.0, 240, 235, 220], [0.0, 1.0, 0.0, 240, 235, 220]], faces=[[0, 1, 2]])
+    )
+    raw_zlib = base64.b64decode(mesh_b64)
+    assert raw_zlib[0] == 0x78
+    decoded = decode_twin_mesh_bin(mesh_b64)
+    assert len(decoded.vertices) == 3 and len(decoded.faces) == 1
+
+    # Multi-frame upload endpoint (SPD-03) accepts >= 4 frames and skips Stage 1 decode
+    frame_files = [("frames", (f"f{i}.jpg", b"\xff\xd8\xff\xe0fake-jpeg", "image/jpeg")) for i in range(6)]
+    resp = client.post("/api/v1/scan/3dgs/frames", files=frame_files, data={"food_label": "apple"})
+    assert resp.status_code == 200
+    f_job = client.get(f"/api/v1/scan/{resp.json()['job_id']}", params={"mesh_format": "bin"}).json()
+    assert f_job["status"] == "completed"
+    assert f_job["result"]["digital_twin"]["mesh_bin"] is not None

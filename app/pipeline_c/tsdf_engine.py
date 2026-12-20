@@ -96,7 +96,7 @@ def run_tsdf_reconstruction(
     out_npz: Path,
     scale_json: Path,
     *,
-    max_keyframes: int = 24,
+    max_keyframes: int = 16,
     voxel_length_m: float = 0.004,
     sdf_trunc_m: float = 0.025,
     max_points: int = 150_000,
@@ -285,6 +285,7 @@ def run_tsdf_reconstruction(
     meta = {
         "engine": "tsdf_dav2_small",
         "license": "Apache-2.0",
+        "open3d_cuda": bool(hasattr(o3d, "core") and o3d.core.cuda.is_available()),
         "views_fused": len(prepared_frames),
         "z_med_m": round(z_med_m, 4),
         "global_depth_scale": round(global_depth_scale, 4),
@@ -309,7 +310,7 @@ def main() -> None:
     parser.add_argument("--colmap-dir", type=Path, required=True)
     parser.add_argument("--scale-json", type=Path, required=True)
     parser.add_argument("--out-npz", type=Path, required=True)
-    parser.add_argument("--max-keyframes", type=int, default=24)
+    parser.add_argument("--max-keyframes", type=int, default=16)
     args = parser.parse_args()
 
     out = run_tsdf_reconstruction(

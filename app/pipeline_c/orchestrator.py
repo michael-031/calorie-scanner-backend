@@ -246,6 +246,54 @@ def apply_gemini_sanity_guard(
     return volume_cm3, False, scale_method, None
 
 
+_GPU_SEMAPHORE = asyncio.Semaphore(1)
+
+
+def _build_gemini_preview_estimate(pred: GeminiFoodPrediction) -> NutritionEstimate:
+    """Build an immediate (~1.2s TTFR) preview estimate while 3D geometry finishes (SPD-06)."""
+    from app.schemas import FoodItemEstimate, MacroBreakdown
+
+    items_out: Optional[list[FoodItemEstimate]] = None
+    if pred.items:
+        items_out = [
+            FoodItemEstimate(
+                food_label=it.food_label,
+                estimated_weight_g=it.estimated_weight_g,
+                density_g_per_cm3=it.density_g_per_cm3,
+                macros=MacroBreakdown(
+                    calories_kcal=it.calories_kcal,
+                    protein_g=it.protein_g,
+                    carbs_g=it.carbs_g,
+                    fat_g=it.fat_g,
+                    fiber_g=it.fiber_g,
+                ),
+                state=it.state,
+                container_type=it.container_type,
+                source=f"Gemini Vision Preview ({settings.gemini_model})",
+                confidence=it.confidence,
+            )
+            for it in pred.items
+        ]
+    return NutritionEstimate(
+        food_label=pred.food_label,
+        confidence=pred.confidence,
+        volume_cm3=None,
+        density_g_per_cm3=pred.density_g_per_cm3,
+        estimated_weight_g=pred.estimated_weight_g,
+        macros=MacroBreakdown(
+            calories_kcal=pred.calories_kcal,
+            protein_g=pred.protein_g,
+            carbs_g=pred.carbs_g,
+            fat_g=pred.fat_g,
+            fiber_g=pred.fiber_g,
+        ),
+        source=f"Gemini Vision Preview ({settings.gemini_model}) · Refining in 3D…",
+        notes=pred.reasoning or "Initial visual estimate — refining exact weight and 3D model.",
+        items=items_out,
+        container_type=pred.container_type,
+    )
+
+
 def _select_3d_engine(requested: Optional[str]) -> str:
     choice = (requested or settings.default_3d_engine or "auto").strip().lower()
     if choice in ("tsdf", "gsplat"):
@@ -270,24 +318,36 @@ async def run_3dgs_pipeline_job(
     plate_diameter_cm: Optional[float] = None,
     container_type: str = "plate",
     engine: Optional[str] = None,
+    pre_extracted_frames_dir: Optional[Path] = None,
 ) -> NutritionEstimate:
     use_dry_run = settings.dry_run_mode if dry_run is None else dry_run
+    use_inprocess = settings.pipeline_exec_mode.strip().lower() != "subprocess"
     tid = trace_id or get_trace_id()
     spans: list[TraceSpan] = []
 
     with ephemeral_job_dir(job_id) as run_dir:
-        frames_dir = run_dir / "frames"
+        frames_dir = pre_extracted_frames_dir if pre_extracted_frames_dir is not None else (run_dir / "frames")
         colmap_dir = run_dir / "colmap"
         cloud_path = run_dir / "cloud.npz"
         ply_fallback = run_dir / "splat.ply"
         volume_json = run_dir / "volume.json"
 
         try:
-            # Stage 1: Frame extraction (blur-filtered <=30 frames @ 720p max)
+            # Stage 1: Frame extraction (skipped when client uploaded pre-extracted keyframes)
             update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.EXTRACT_FRAMES, progress_pct=15, spans=spans)
             with trace_stage("extract_frames", job_id=job_id, trace_id=tid, spans_out=spans):
-                if use_dry_run:
-                    await asyncio.sleep(0.01)
+                if use_dry_run or pre_extracted_frames_dir is not None:
+                    await asyncio.sleep(0.005)
+                elif use_inprocess:
+                    from app.pipeline_c.stage1_frames import extract_frames
+
+                    await asyncio.to_thread(
+                        extract_frames,
+                        video_path,
+                        frames_dir,
+                        settings.max_frames,
+                        settings.max_frame_height,
+                    )
                 else:
                     await asyncio.to_thread(
                         _run_module_subprocess,
@@ -304,7 +364,7 @@ async def run_3dgs_pipeline_job(
                         ],
                     )
 
-            # Stage 2 + Stage 1b in PARALLEL: COLMAP poses + 3-tier scale || Gemini Vision food ID
+            # Stage 2 + Stage 1b in PARALLEL: SfM poses + 3-tier scale || Gemini Vision food ID
             update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.COLMAP_POSES, progress_pct=40, spans=spans)
             gemini_pred: Optional[GeminiFoodPrediction] = None
             effective_gemini_key = settings.gemini_api_key.strip() or (gemini_api_key or "").strip()
@@ -319,11 +379,25 @@ async def run_3dgs_pipeline_job(
                 ref_frame = extracted[0]
                 try:
                     with trace_stage("gemini_video_food_id", job_id=job_id, trace_id=tid, spans_out=spans):
-                        return await analyze_food_with_gemini(
+                        pred = await analyze_food_with_gemini(
                             ref_frame,
                             food_hint=food_label,
                             api_key=effective_gemini_key,
                         )
+                    # Publish immediate progressive preview (~1.2s TTFR) while 3D stages continue
+                    try:
+                        preview = _build_gemini_preview_estimate(pred)
+                        update_job_stage(
+                            job_id,
+                            status=JobStatus.RUNNING,
+                            stage=PipelineStage.COLMAP_POSES,
+                            progress_pct=45,
+                            partial_result=preview,
+                            spans=spans,
+                        )
+                    except Exception:
+                        pass
+                    return pred
                 except Exception:
                     return None
 
@@ -331,6 +405,19 @@ async def run_3dgs_pipeline_job(
                 with trace_stage("colmap_poses", job_id=job_id, trace_id=tid, spans_out=spans):
                     if use_dry_run:
                         await asyncio.sleep(0.01)
+                    elif use_inprocess:
+                        from app.pipeline_c.stage2_poses import run_colmap_sparse
+
+                        async with _GPU_SEMAPHORE:
+                            await asyncio.to_thread(
+                                run_colmap_sparse,
+                                frames_dir,
+                                colmap_dir,
+                                max_features=settings.colmap_max_features,
+                                reference_cm=reference_cm,
+                                plate_diameter_cm=plate_diameter_cm,
+                                sfm_max_frames=settings.sfm_max_frames,
+                            )
                     else:
                         s2_args = [
                             "--images-dir",
@@ -428,22 +515,36 @@ async def run_3dgs_pipeline_job(
                 if use_dry_run:
                     await asyncio.sleep(0.01)
                 elif active_engine == "tsdf":
-                    await asyncio.to_thread(
-                        _run_module_subprocess,
-                        "app.pipeline_c.tsdf_engine",
-                        [
-                            "--images-dir",
-                            str(frames_dir),
-                            "--colmap-dir",
-                            str(colmap_dir),
-                            "--scale-json",
-                            str(colmap_dir / "scale.json"),
-                            "--out-npz",
-                            str(cloud_path),
-                            "--max-keyframes",
-                            str(min(36, max(24, settings.max_frames // 2))),
-                        ],
-                    )
+                    tsdf_kf = min(20, max(12, settings.sfm_max_frames))
+                    if use_inprocess:
+                        from app.pipeline_c.tsdf_engine import run_tsdf_reconstruction
+
+                        async with _GPU_SEMAPHORE:
+                            await asyncio.to_thread(
+                                run_tsdf_reconstruction,
+                                frames_dir,
+                                colmap_dir,
+                                cloud_path,
+                                colmap_dir / "scale.json",
+                                max_keyframes=tsdf_kf,
+                            )
+                    else:
+                        await asyncio.to_thread(
+                            _run_module_subprocess,
+                            "app.pipeline_c.tsdf_engine",
+                            [
+                                "--images-dir",
+                                str(frames_dir),
+                                "--colmap-dir",
+                                str(colmap_dir),
+                                "--scale-json",
+                                str(colmap_dir / "scale.json"),
+                                "--out-npz",
+                                str(cloud_path),
+                                "--max-keyframes",
+                                str(tsdf_kf),
+                            ],
+                        )
                 else:
                     stage3_out = ply_fallback
                     await asyncio.to_thread(
@@ -495,34 +596,49 @@ async def run_3dgs_pipeline_job(
                         "Set DRY_RUN_MODE=false on Colab Pro / GPU host for live reconstruction."
                     )
                 else:
-                    stage4_args = [
-                        "--ply",
-                        str(stage3_out),
-                        "--scale-json",
-                        str(colmap_dir / "scale.json"),
-                        "--out-json",
-                        str(volume_json),
-                        "--images-dir",
-                        str(frames_dir),
-                        "--colmap-dir",
-                        str(colmap_dir),
-                        "--container-type",
-                        eff_container,
-                    ]
-                    if gemini_pred is not None and gemini_pred.food_box_2d:
-                        food_box_path = run_dir / "food_box.json"
-                        food_box_path.write_text(
-                            json.dumps({"food_box_2d": gemini_pred.food_box_2d}),
-                            encoding="utf-8",
-                        )
-                        stage4_args.extend(["--food-box-json", str(food_box_path)])
+                    if use_inprocess:
+                        from app.pipeline_c.stage4_volume import estimate_volume_cm3
 
-                    await asyncio.to_thread(
-                        _run_module_subprocess,
-                        "app.pipeline_c.stage4_volume",
-                        stage4_args,
-                    )
-                    vol_data = json.loads(volume_json.read_text(encoding="utf-8"))
+                        async with _GPU_SEMAPHORE:
+                            vol_data = await asyncio.to_thread(
+                                estimate_volume_cm3,
+                                stage3_out,
+                                colmap_dir / "scale.json",
+                                volume_json,
+                                images_dir=frames_dir,
+                                colmap_dir=colmap_dir,
+                                food_box_2d=gemini_pred.food_box_2d if gemini_pred is not None else None,
+                                container_type=eff_container,
+                            )
+                    else:
+                        stage4_args = [
+                            "--ply",
+                            str(stage3_out),
+                            "--scale-json",
+                            str(colmap_dir / "scale.json"),
+                            "--out-json",
+                            str(volume_json),
+                            "--images-dir",
+                            str(frames_dir),
+                            "--colmap-dir",
+                            str(colmap_dir),
+                            "--container-type",
+                            eff_container,
+                        ]
+                        if gemini_pred is not None and gemini_pred.food_box_2d:
+                            food_box_path = run_dir / "food_box.json"
+                            food_box_path.write_text(
+                                json.dumps({"food_box_2d": gemini_pred.food_box_2d}),
+                                encoding="utf-8",
+                            )
+                            stage4_args.extend(["--food-box-json", str(food_box_path)])
+
+                        await asyncio.to_thread(
+                            _run_module_subprocess,
+                            "app.pipeline_c.stage4_volume",
+                            stage4_args,
+                        )
+                        vol_data = json.loads(volume_json.read_text(encoding="utf-8"))
                     volume_cm3 = float(vol_data["volume_cm3"])
                     low_conf_container = bool(vol_data.get("low_confidence_container", eff_container == "bowl"))
                     raw_dims = vol_data.get("dimensions_cm") or {"length_cm": 0.0, "width_cm": 0.0, "height_cm": 0.0}
@@ -707,3 +823,12 @@ async def run_3dgs_pipeline_job(
                         video_path.parent.rmdir()
                 except OSError:
                     pass
+            if (
+                not settings.keep_debug_artifacts
+                and pre_extracted_frames_dir is not None
+                and pre_extracted_frames_dir.exists()
+                and pre_extracted_frames_dir.name.startswith(".tmp_")
+            ):
+                import shutil
+
+                shutil.rmtree(pre_extracted_frames_dir, ignore_errors=True)

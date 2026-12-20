@@ -163,37 +163,62 @@ def align_colmap_to_metric_depth_maps(
 def predict_depth_maps_meters(
     images_dir: Path,
     image_names: list[str],
+    *,
+    batch_size: int = 8,
 ) -> dict[str, tuple[object, int, int]]:
-    """Run cached Apache-2.0 Depth-Anything-V2-Metric-Indoor-Small across selected keyframes."""
+    """Run cached Apache-2.0 Depth-Anything-V2-Metric-Indoor-Small in batched FP16 on CUDA (SPD-04)."""
     import numpy as np  # type: ignore
     from PIL import Image  # type: ignore
     import torch  # type: ignore
 
     processor, model, device = _get_or_load_depth_model()
+    loaded: list[tuple[str, object, int, int]] = []
+    for img_name in image_names:
+        img_path = images_dir / img_name
+        if not img_path.exists():
+            continue
+        pil_img = Image.open(img_path).convert("RGB")
+        w, h = pil_img.size
+        loaded.append((img_name, pil_img, w, h))
+
+    if not loaded:
+        return {}
+
     depth_maps_m: dict[str, tuple[object, int, int]] = {}
-    with torch.no_grad():
-        for img_name in image_names:
-            img_path = images_dir / img_name
-            if not img_path.exists():
-                continue
-            pil_img = Image.open(img_path).convert("RGB")
-            w, h = pil_img.size
-            inputs = processor(images=pil_img, return_tensors="pt").to(device)
-            outputs = model(**inputs)
+    use_amp = device == "cuda"
+    eff_bs = max(1, batch_size) if use_amp else 1
+
+    with torch.inference_mode():
+        for start in range(0, len(loaded), eff_bs):
+            chunk = loaded[start : start + eff_bs]
+            pil_batch = [item[1] for item in chunk]
+            target_sizes = [(item[3], item[2]) for item in chunk]
+            inputs = processor(images=pil_batch, return_tensors="pt").to(device)
+            if use_amp:
+                with torch.autocast("cuda", dtype=torch.float16):
+                    outputs = model(**inputs)
+            else:
+                outputs = model(**inputs)
+
             if hasattr(processor, "post_process_depth_estimation"):
                 post = processor.post_process_depth_estimation(
-                    outputs, target_sizes=[(h, w)]
+                    outputs, target_sizes=target_sizes
                 )
-                depth_tensor = post[0]["predicted_depth"]
+                for idx, (img_name, _pil, w, h) in enumerate(chunk):
+                    depth_tensor = post[idx]["predicted_depth"]
+                    depth_np = depth_tensor.detach().float().cpu().numpy().astype(np.float32)
+                    depth_maps_m[img_name] = (depth_np, w, h)
             else:
-                depth_tensor = torch.nn.functional.interpolate(
-                    outputs.predicted_depth.unsqueeze(1),
-                    size=(h, w),
-                    mode="bicubic",
-                    align_corners=False,
-                ).squeeze(1)[0]
-            depth_np = depth_tensor.detach().cpu().numpy().astype(np.float32)
-            depth_maps_m[img_name] = (depth_np, w, h)
+                preds = outputs.predicted_depth
+                for idx, (img_name, _pil, w, h) in enumerate(chunk):
+                    depth_tensor = torch.nn.functional.interpolate(
+                        preds[idx : idx + 1].unsqueeze(1).float(),
+                        size=(h, w),
+                        mode="bicubic",
+                        align_corners=False,
+                    ).squeeze(1)[0]
+                    depth_np = depth_tensor.detach().cpu().numpy().astype(np.float32)
+                    depth_maps_m[img_name] = (depth_np, w, h)
     return depth_maps_m
 
 
