@@ -66,13 +66,36 @@ def _backproject_rgbd_to_world(
     return pts_world, cols
 
 
+def _filter_depth_edges(depth_m, rel_grad_thresh: float = 0.04):
+    """Zero out flying depth-edge pixels (which cause vertical stalactites) and smooth micro-noise."""
+    import numpy as np  # type: ignore
+
+    d = np.asarray(depth_m, dtype=np.float32).copy()
+    d[~np.isfinite(d)] = 0.0
+    try:
+        import cv2  # type: ignore
+
+        d = cv2.medianBlur(d, 3)
+    except Exception:
+        pass
+
+    dx = np.zeros_like(d)
+    dy = np.zeros_like(d)
+    dx[:, 1:-1] = np.maximum(np.abs(d[:, 1:-1] - d[:, :-2]), np.abs(d[:, 1:-1] - d[:, 2:]))
+    dy[1:-1, :] = np.maximum(np.abs(d[1:-1, :] - d[:-2, :]), np.abs(d[1:-1, :] - d[2:, :]))
+    grad = np.maximum(dx, dy)
+    edge_mask = (d > 0.0) & (grad > (rel_grad_thresh * np.maximum(d, 0.05)))
+    d[edge_mask] = 0.0
+    return d
+
+
 def run_tsdf_reconstruction(
     images_dir: Path,
     colmap_dir: Path,
     out_npz: Path,
     scale_json: Path,
     *,
-    max_keyframes: int = 12,
+    max_keyframes: int = 24,
     voxel_length_m: float = 0.004,
     sdf_trunc_m: float = 0.025,
     max_points: int = 150_000,
@@ -181,7 +204,7 @@ def run_tsdf_reconstruction(
             scale_adj = max(lo_s, min(hi_s, trimmed_median(ratios, trim_fraction=0.25)))
         else:
             scale_adj = global_depth_scale
-        depth_clean = depth_clean * scale_adj
+        depth_clean = _filter_depth_edges(depth_clean * scale_adj, rel_grad_thresh=0.04)
 
         rgb_np = np.ascontiguousarray(
             np.asarray(Image.open(images_dir / name).convert("RGB").resize((w, h)), dtype=np.uint8)
@@ -285,7 +308,7 @@ def main() -> None:
     parser.add_argument("--colmap-dir", type=Path, required=True)
     parser.add_argument("--scale-json", type=Path, required=True)
     parser.add_argument("--out-npz", type=Path, required=True)
-    parser.add_argument("--max-keyframes", type=int, default=12)
+    parser.add_argument("--max-keyframes", type=int, default=24)
     args = parser.parse_args()
 
     out = run_tsdf_reconstruction(

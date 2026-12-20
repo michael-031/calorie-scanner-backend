@@ -70,6 +70,23 @@ def _get_or_load_sam_model():
         return _SAM_CACHE
 
 
+def _erode_mask_px(mask_bool, px: int = 3):
+    """Erode a boolean segmentation mask by `px` pixels to shave off plate/table edge bleed."""
+    if px <= 0:
+        return mask_bool
+    try:
+        import cv2  # type: ignore
+        import numpy as np  # type: ignore
+
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px + 1, 2 * px + 1))
+        eroded = cv2.erode(mask_bool.astype(np.uint8), k, iterations=1).astype(bool)
+        if float(eroded.mean()) >= 0.01:
+            return eroded
+    except Exception:
+        pass
+    return mask_bool
+
+
 def segment_food_mask_grabcut(
     image_bgr,
     box_norm_1000: Optional[list[float]] = None,
@@ -83,7 +100,7 @@ def segment_food_mask_grabcut(
     if _should_use_sam() and box_norm_1000 and len(box_norm_1000) == 4:
         sam_mask = _try_cloud_sam_mask(image_bgr, box_norm_1000)
         if sam_mask is not None:
-            return sam_mask
+            return _erode_mask_px(sam_mask, px=3)
 
     # Downscale to <=360px long side so GrabCut runs in ~25 ms per keyframe
     max_side = 360
@@ -122,7 +139,7 @@ def segment_food_mask_grabcut(
         fg_small[y1 : y1 + rh, x1 : x1 + rw] = 1
 
     full_mask = cv2.resize(fg_small, (w, h), interpolation=cv2.INTER_NEAREST)
-    return full_mask.astype(bool)
+    return _erode_mask_px(full_mask.astype(bool), px=3)
 
 
 def _try_cloud_sam_mask(image_bgr, box_norm_1000: list[float]):

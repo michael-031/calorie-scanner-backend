@@ -16,17 +16,19 @@ from app.pipeline_c.worker import maybe_evict_models
 from app.schemas import (
     DigitalTwinPreview,
     DimensionsCm,
+    FoodItemEstimate,
     JobStatus,
+    MacroBreakdown,
     NutritionEstimate,
     PipelineStage,
     TraceSpan,
     TwinMesh,
 )
 from app.services.density import (
-    _is_known_whole_food,
     calculate_macros_from_weight,
     fetch_usda_per_100g,
     get_food_reference,
+    get_food_reference_match,
 )
 from app.services.gemini_vision import GeminiFoodPrediction, analyze_food_with_gemini
 from app.services.job_store import update_job_stage
@@ -116,6 +118,99 @@ def _looks_like_white_rice_rgb(points: list[list[float]]) -> bool:
     mb = sum(float(p[5]) for p in rgb_pts) / n
     spread = max(mr, mg, mb) - min(mr, mg, mb)
     return mr >= 165.0 and mg >= 165.0 and mb >= 145.0 and spread <= 38.0
+
+
+def _compute_multi_item_density(gemini_pred: GeminiFoodPrediction) -> float:
+    """Compute volume-weighted composite density (g/cm^3) across all detected food items."""
+    total_w = 0.0
+    total_v = 0.0
+    for item in gemini_pred.items:
+        iref, iscore, isingle = get_food_reference_match(item.food_label)
+        idens = (
+            iref.density_g_per_cm3
+            if (isingle or iscore >= 0.95)
+            else (item.density_g_per_cm3 or iref.density_g_per_cm3)
+        )
+        idens = max(0.15, min(1.6, float(idens)))
+        iw = max(float(item.estimated_weight_g), 1.0)
+        total_w += iw
+        total_v += iw / idens
+    if total_v > 0:
+        return round(total_w / total_v, 3)
+    return round(gemini_pred.density_g_per_cm3 or 0.85, 3)
+
+
+def _ground_3d_multi_items(
+    gemini_pred: GeminiFoodPrediction,
+    total_volume_cm3: float,
+    active_engine: str,
+) -> tuple[list[FoodItemEstimate], float, MacroBreakdown, str]:
+    """Allocate 3D-measured volume across all detected items and ground each item's macros."""
+    item_specs: list[tuple] = []
+    total_vlm_vol = 0.0
+    for item in gemini_pred.items:
+        iref, iscore, isingle = get_food_reference_match(item.food_label)
+        use_usda = isingle or iscore >= 0.95
+        idens = (
+            iref.density_g_per_cm3
+            if use_usda
+            else (item.density_g_per_cm3 or iref.density_g_per_cm3)
+        )
+        idens = max(0.15, min(1.6, float(idens)))
+        vlm_w = max(float(item.estimated_weight_g), 1.0)
+        vlm_v = vlm_w / idens
+        total_vlm_vol += vlm_v
+        item_specs.append((item, iref, use_usda, idens, vlm_w, vlm_v))
+
+    grounded_items: list[FoodItemEstimate] = []
+    tot_w = tot_cal = tot_p = tot_c = tot_f = tot_fib = 0.0
+    for item, iref, use_usda, idens, vlm_w, vlm_v in item_specs:
+        vol_share = (vlm_v / total_vlm_vol) if total_vlm_vol > 0 else (1.0 / max(len(item_specs), 1))
+        item_vol = round(max(total_volume_cm3 * vol_share, 1.0), 1)
+        item_w = round(max(item_vol * idens, 1.0), 1)
+        if use_usda:
+            imacros, isrc = calculate_macros_from_weight(iref.label, item_w)
+        else:
+            item_scale = item_w / vlm_w
+            imacros = MacroBreakdown(
+                calories_kcal=round(item.calories_kcal * item_scale, 1),
+                protein_g=round(item.protein_g * item_scale, 1),
+                carbs_g=round(item.carbs_g * item_scale, 1),
+                fat_g=round(item.fat_g * item_scale, 1),
+                fiber_g=round(item.fiber_g * item_scale, 1),
+            )
+            isrc = f"Gemini Vision ({settings.gemini_model})"
+
+        tot_w += item_w
+        tot_cal += imacros.calories_kcal
+        tot_p += imacros.protein_g
+        tot_c += imacros.carbs_g
+        tot_f += imacros.fat_g
+        tot_fib += imacros.fiber_g
+
+        grounded_items.append(
+            FoodItemEstimate(
+                food_label=item.food_label,
+                estimated_weight_g=item_w,
+                volume_cm3=item_vol,
+                density_g_per_cm3=round(idens, 3),
+                macros=imacros,
+                state=item.state,
+                container_type=item.container_type,
+                source=isrc,
+                confidence=item.confidence,
+            )
+        )
+
+    total_macros = MacroBreakdown(
+        calories_kcal=round(tot_cal, 1),
+        protein_g=round(tot_p, 1),
+        carbs_g=round(tot_c, 1),
+        fat_g=round(tot_f, 1),
+        fiber_g=round(tot_fib, 1),
+    )
+    source = f"3D ({active_engine}) + Gemini Vision ({settings.gemini_model}) · Multi-Item Grounded"
+    return grounded_items, round(tot_w, 1), total_macros, source
 
 
 def apply_gemini_sanity_guard(
@@ -220,11 +315,12 @@ async def run_3dgs_pipeline_job(
                 extracted = sorted(frames_dir.glob("frame_*.jpg"))
                 if not extracted:
                     return None
-                mid_frame = extracted[len(extracted) // 2]
+                # Use the first extracted sharp frame (upright starting angle of the 360 orbit)
+                ref_frame = extracted[0]
                 try:
                     with trace_stage("gemini_video_food_id", job_id=job_id, trace_id=tid, spans_out=spans):
                         return await analyze_food_with_gemini(
-                            mid_frame,
+                            ref_frame,
                             food_hint=food_label,
                             api_key=effective_gemini_key,
                         )
@@ -278,23 +374,23 @@ async def run_3dgs_pipeline_job(
                             poses = parse_images_txt(txt_dir / "images.txt")
                             pts_xyz, _ = load_sparse_points_txt(txt_dir / "points3D.txt")
                             extracted = sorted(frames_dir.glob("frame_*.jpg"))
-                            mid_name = (
-                                extracted[len(extracted) // 2].name
+                            ref_name = (
+                                extracted[0].name
                                 if extracted
-                                else (sorted(poses.keys())[len(poses) // 2] if poses else "")
+                                else (sorted(poses.keys())[0] if poses else "")
                             )
-                            if mid_name and mid_name not in poses and poses:
-                                mid_name = sorted(poses.keys())[len(poses) // 2]
+                            if ref_name and ref_name not in poses and poses:
+                                ref_name = sorted(poses.keys())[0]
                             refined = (
                                 estimate_scale_from_2d_plate_box(
                                     cameras,
                                     poses,
                                     pts_xyz,
-                                    mid_name,
+                                    ref_name,
                                     gemini_pred.plate_box_2d,
                                     plate_diameter_cm,
                                 )
-                                if mid_name
+                                if ref_name
                                 else None
                             )
                             if refined is not None:
@@ -359,17 +455,17 @@ async def run_3dgs_pipeline_job(
 
             # Stage 4: Vectorized Multi-Cluster 3D Segmentation & Volume estimation (cm^3)
             update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.SEGMENT_AND_VOLUME, progress_pct=88, spans=spans)
-            ref = get_food_reference(resolved_label)
-            known_whole_food = _is_known_whole_food(resolved_label)
-            effective_density = (
-                ref.density_g_per_cm3
-                if known_whole_food
-                else (
-                    gemini_pred.density_g_per_cm3
-                    if (gemini_pred is not None and gemini_pred.density_g_per_cm3)
-                    else ref.density_g_per_cm3
-                )
-            )
+            has_multi_items = bool(gemini_pred is not None and len(gemini_pred.items) > 1)
+            ref, match_score, is_confident_single = get_food_reference_match(resolved_label)
+            known_whole_food = (not has_multi_items) and (is_confident_single or match_score >= 0.95)
+            if has_multi_items and gemini_pred is not None:
+                effective_density = _compute_multi_item_density(gemini_pred)
+            elif known_whole_food:
+                effective_density = ref.density_g_per_cm3
+            elif gemini_pred is not None and gemini_pred.density_g_per_cm3:
+                effective_density = gemini_pred.density_g_per_cm3
+            else:
+                effective_density = ref.density_g_per_cm3
             scale_calibrated = False
             scale_method = "dry_run" if use_dry_run else "uncalibrated"
             preview_points: list[list[float]] = []
@@ -450,6 +546,10 @@ async def run_3dgs_pipeline_job(
                         )
 
                     note_parts = [f"3D engine: {active_engine} ({scale_method})."]
+                    if scale_method == "metric_depth_ai":
+                        note_parts.append(
+                            "Fallback scale (Metric Depth AI): include a 5 cm ArUco card or full plate rim for calibrated gram accuracy."
+                        )
                     if sanity_warning:
                         note_parts.append(sanity_warning)
                     if low_conf_container:
@@ -460,14 +560,36 @@ async def run_3dgs_pipeline_job(
 
             # Stage 5: Density x Volume -> Weight (g) -> Calories & Macros
             update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.NUTRITION_LOOKUP, progress_pct=95, spans=spans)
+            grounded_items: Optional[list[FoodItemEstimate]] = None
             with trace_stage("nutrition_lookup", job_id=job_id, trace_id=tid, spans_out=spans):
-                estimated_weight_g = round(volume_cm3 * effective_density, 1)
-                if gemini_pred is not None and known_whole_food:
+                if gemini_pred is not None and len(gemini_pred.items) > 1:
+                    grounded_items, estimated_weight_g, macros, source = _ground_3d_multi_items(
+                        gemini_pred, volume_cm3, active_engine
+                    )
+                    display_label = gemini_pred.food_label
+                    confidence = gemini_pred.confidence
+                elif gemini_pred is not None and known_whole_food:
+                    estimated_weight_g = round(volume_cm3 * effective_density, 1)
                     macros, _ = calculate_macros_from_weight(ref.label, estimated_weight_g)
                     source = f"3D ({active_engine}) + Gemini Vision · USDA Grounded"
                     display_label = ref.label
                     confidence = gemini_pred.confidence
+                    if gemini_pred.items:
+                        grounded_items = [
+                            FoodItemEstimate(
+                                food_label=ref.label,
+                                estimated_weight_g=estimated_weight_g,
+                                volume_cm3=round(volume_cm3, 1),
+                                density_g_per_cm3=effective_density,
+                                macros=macros,
+                                state=gemini_pred.items[0].state,
+                                container_type=gemini_pred.items[0].container_type or eff_container,
+                                source=source,
+                                confidence=confidence,
+                            )
+                        ]
                 elif gemini_pred is not None:
+                    estimated_weight_g = round(volume_cm3 * effective_density, 1)
                     usda_override = {
                         "calories": (gemini_pred.calories_kcal / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
                         "protein": (gemini_pred.protein_g / max(gemini_pred.estimated_weight_g, 1.0)) * 100.0,
@@ -479,7 +601,22 @@ async def run_3dgs_pipeline_job(
                     source = f"3D ({active_engine}) + Gemini Vision ({settings.gemini_model})"
                     display_label = gemini_pred.food_label
                     confidence = gemini_pred.confidence
+                    if gemini_pred.items:
+                        grounded_items = [
+                            FoodItemEstimate(
+                                food_label=gemini_pred.items[0].food_label,
+                                estimated_weight_g=estimated_weight_g,
+                                volume_cm3=round(volume_cm3, 1),
+                                density_g_per_cm3=effective_density,
+                                macros=macros,
+                                state=gemini_pred.items[0].state,
+                                container_type=gemini_pred.items[0].container_type or eff_container,
+                                source=source,
+                                confidence=confidence,
+                            )
+                        ]
                 else:
+                    estimated_weight_g = round(volume_cm3 * effective_density, 1)
                     usda = None if use_dry_run else await fetch_usda_per_100g(ref.label)
                     macros, source = calculate_macros_from_weight(ref.label, estimated_weight_g, usda_override=usda)
                     display_label = ref.label
@@ -506,6 +643,7 @@ async def run_3dgs_pipeline_job(
                 source=source,
                 notes=note,
                 digital_twin=digital_twin,
+                items=grounded_items,
                 container_type=eff_container,
                 low_confidence_container=low_conf_container,
             )

@@ -229,6 +229,7 @@ FOOD_DATABASE: dict[str, FoodReference] = {
     "chia seeds": _F("Chia Seeds", 0.72, 28.0, 486.0, 16.5, 42.1, 30.7, 34.4),
 
     # --- Dairy & Beverages ---
+    "milkfish": _F("Fried Milkfish (Bangus)", 0.92, 140.0, 210.0, 22.0, 2.0, 12.5, 0.0, False),
     "milk": _F("Whole Milk", 1.03, 240.0, 61.0, 3.2, 4.8, 3.3, 0.0),
     "skim milk": _F("Nonfat Skim Milk", 1.04, 240.0, 34.0, 3.4, 5.0, 0.1, 0.0),
     "soy milk": _F("Unsweetened Soy Milk", 1.02, 240.0, 33.0, 2.8, 1.8, 1.8, 0.6),
@@ -295,9 +296,13 @@ NEGATIVE_MODIFIERS = frozenset({
     "salad",
     "stew",
     "curry",
+    "coconut",
 })
 
 FOOD_SYNONYMS: dict[str, str] = {
+    "bangus": "milkfish",
+    "fried milkfish": "milkfish",
+    "daing na bangus": "milkfish",
     "white rice": "cooked rice",
     "steamed rice": "cooked rice",
     "steamed white rice": "cooked rice",
@@ -377,6 +382,7 @@ def get_food_reference_match(food_label: str) -> tuple[FoodReference, float, boo
 
     best_key: Optional[str] = None
     best_score = 0.0
+    best_precision = 0.0
     q_idf_total = sum(_idf(t) for t in q_tokens) or 1.0
 
     for db_key, db_tokens in _DB_TOKEN_SETS.items():
@@ -411,11 +417,12 @@ def get_food_reference_match(food_label: str) -> tuple[FoodReference, float, boo
 
         if score > best_score:
             best_score = score
+            best_precision = precision_q
             best_key = db_key
 
     if best_key is not None and best_score >= 0.65:
         ref = FOOD_DATABASE[best_key]
-        confident = best_score >= 0.78 and ref.is_single_ingredient
+        confident = best_score >= 0.78 and best_precision >= 0.55 and ref.is_single_ingredient
         return ref, round(best_score, 3), confident
 
     # Safe rice fallback when no negative modifier is present

@@ -452,9 +452,9 @@ def build_food_surface_mesh(
     span_u = max(max_u - min_u, 0.5)
     span_v = max(max_v - min_v, 0.5)
 
-    cell = max(span_u, span_v) / 36.0
-    inner_u = max(12, min(42, int(math.ceil(span_u / cell))))
-    inner_v = max(12, min(42, int(math.ceil(span_v / cell))))
+    cell = max(span_u, span_v) / 64.0
+    inner_u = max(12, min(72, int(math.ceil(span_u / cell))))
+    inner_v = max(12, min(72, int(math.ceil(span_v / cell))))
     # +3 gives a 1-cell zero-height apron around all sides so the food closes onto the plate
     nu = inner_u + 3
     nv = inner_v + 3
@@ -532,6 +532,17 @@ def build_food_surface_mesh(
                 grid_h[iu][iv] = 0.0
     occ = pruned_occ
 
+    # Chamfered outer-rim taper: gently slope perimeter cells down so food rests cleanly instead of vertical cliffs
+    taper_updates: list[tuple[int, int, float]] = []
+    for iu in range(1, nu - 1):
+        for iv in range(1, nv - 1):
+            if not occ[iu][iv]:
+                continue
+            if not (occ[iu - 1][iv] and occ[iu + 1][iv] and occ[iu][iv - 1] and occ[iu][iv + 1]):
+                taper_updates.append((iu, iv, grid_h[iu][iv] * 0.72))
+    for iu, iv, new_h in taper_updates:
+        grid_h[iu][iv] = new_h
+
     # Single edge-preserving height-only smooth pass (keeps food RGB crisp and avoids mountain blur)
     next_h = [[0.0] * nv for _ in range(nu)]
     for iu in range(1, nu - 1):
@@ -605,7 +616,7 @@ def build_food_surface_mesh(
     for iu in range(nu - 1):
         for iv in range(nv - 1):
             occ_count = int(occ[iu][iv]) + int(occ[iu + 1][iv]) + int(occ[iu][iv + 1]) + int(occ[iu + 1][iv + 1])
-            if occ_count < 2:
+            if occ_count < 3:
                 continue
             v00 = get_vid(iu, iv)
             v10 = get_vid(iu + 1, iv)
@@ -622,7 +633,7 @@ def compute_dimensions_and_preview(
     plane: tuple[float, float, float, float],
     *,
     food_colors: Optional[list[tuple[int, int, int]]] = None,
-    max_preview_points: int = 320,
+    max_preview_points: int = 2400,
 ) -> tuple[dict[str, float], list[list[float]], dict[str, list]]:
     """Compute plate-aligned (length_cm, width_cm, height_cm), true-color points, and solid 3D mesh."""
     if not food_points:
@@ -876,6 +887,14 @@ def estimate_volume_cm3(
             food_colors = [(int(c[0]), int(c[1]), int(c[2])) for c in all_cols.tolist()]
 
         plane = (a, b, c, d_val)
+        # Strip stray vertical edge spikes before rim trimming and meshing
+        if len(food_pts) >= 40:
+            tmp_pcd = o3d.geometry.PointCloud()
+            tmp_pcd.points = o3d.utility.Vector3dVector(np.asarray(food_pts, dtype=np.float64))
+            _, keep_idx = tmp_pcd.remove_radius_outlier(nb_points=8, radius=1.0)
+            if len(keep_idx) >= 40:
+                food_pts = [food_pts[i] for i in keep_idx]
+                food_colors = [food_colors[i] for i in keep_idx]
         food_pts, food_colors = trim_plate_apron_points(food_pts, food_colors, plane)
         volume_cm3 = compute_surface_column_volume_cm3(
             food_pts, plane, voxel_size_cm=voxel_size_cm

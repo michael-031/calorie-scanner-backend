@@ -585,3 +585,29 @@ def test_gemini_plate_box_2d_and_pinhole_plate_scale():
     assert meta["method"] == "plate_box_anchor"
     assert meta["samples_in_plate"] == 32
     assert math.isclose(meta["cm_per_colmap_unit"], 10.0, rel_tol=0.02)
+
+
+def test_multiword_milk_dish_not_overwritten_as_whole_milk_and_highres_mesh():
+    from app.pipeline_c.stage4_volume import build_food_surface_mesh
+
+    # "pork in coconut milk" MUST NOT match single-ingredient "Whole Milk"
+    ref_coconut, _, confident_coconut = get_food_reference_match("pork in coconut milk")
+    assert confident_coconut is False
+    assert ref_coconut.label != "Whole Milk"
+
+    # "fried milkfish" MUST match Milkfish (Bangus), NOT Whole Milk
+    ref_fish = get_food_reference("fried milkfish")
+    assert ref_fish.label == "Fried Milkfish (Bangus)"
+
+    # Synthetic 10x10 cm dome mound produces >1500 triangles with chamfered edges
+    projected = [
+        (x * 0.25, y * 0.25, max(0.2, 4.0 - 0.1 * ((x * 0.25 - 5.0) ** 2 + (y * 0.25 - 5.0) ** 2)))
+        for x in range(41)
+        for y in range(41)
+    ]
+    colors = [(210, 150, 90)] * len(projected)
+    mesh = build_food_surface_mesh(projected, colors, cu=5.0, cv=5.0, ch=2.0, height_cm=4.0)
+    assert len(mesh["faces"]) > 1500
+    assert len(mesh["vertices"]) > 800
+    n_verts = len(mesh["vertices"])
+    assert all(0 <= i < n_verts for tri in mesh["faces"] for i in tri)
