@@ -27,6 +27,7 @@ Analyze ALL edible food items in this photo and return ONLY valid JSON with this
   "fiber_g": 1.0,
   "food_box_2d": [220, 240, 780, 760],
   "plate_box_2d": [120, 140, 880, 860],
+  "plate_diameter_cm": 25.0,
   "container_type": "plate",
   "reasoning": "one concise sentence explaining visible scale cues (plate rim, utensils, hand, grain size)",
   "items": [
@@ -47,13 +48,16 @@ Analyze ALL edible food items in this photo and return ONLY valid JSON with this
   ]
 }
 Rules:
-- Use realistic cooked/edible portion weights in grams based on visual cues (grain size, plate rim, bowl, utensils, hand).
-- `food_box_2d` is [ymin, xmin, ymax, xmax] normalized 0..1000 tightly enclosing ONLY the edible food (exclude plate rim and table background).
+- Identify EVERY distinct food item visible on the plate (e.g. meat/protein, rice/starch, vegetables, fruit, side items) and list each one as its own entry in `items`. Do NOT collapse a multi-food plate into a single item or a side beverage.
+- Use realistic cooked/edible portion weights in grams for each item based on visual cues (grain size, plate rim, bowl, utensils, hand, reference marker).
+- Top-level `food_box_2d` is [ymin, xmin, ymax, xmax] normalized 0..1000 tightly enclosing ALL edible food items on the plate together (exclude empty plate rim, ArUco marker, and table background).
+- Each item's `food_box_2d` tightly encloses that specific food item.
 - `plate_box_2d` is [ymin, xmin, ymax, xmax] normalized 0..1000 enclosing the outer rim of the plate or bowl holding the food (or null if standalone food with no plate/bowl).
+- `plate_diameter_cm` is the estimated outer diameter in cm of the plate or bowl holding the food based on visual cues (utensils, rice grains, hand; typically 14..32 cm), or null if standalone.
 - `container_type` is one of: "plate", "bowl", "cup", "standalone".
-- `density_g_per_cm3` is typical bulk density of the food (e.g. cooked rice ~0.85, meat ~1.05, fruit ~0.85-0.95, bread ~0.35).
-- List every distinct item on a mixed plate inside `items`; top-level totals should equal the sum of `items`.
-- If the user provided a food hint, use it to disambiguate ingredients, but rely on the image for portion size.
+- `density_g_per_cm3` is typical bulk density of the food (e.g. cooked rice ~0.85, meat ~1.05, vegetables ~0.55-0.70, fruit ~0.85-0.95, bread ~0.35, milk ~1.03).
+- Top-level `estimated_weight_g`, `calories_kcal`, `protein_g`, `carbs_g`, `fat_g`, and `fiber_g` MUST equal the sum of `items`.
+- If the user provided a food hint, use it to disambiguate ingredients, but rely on the image for all visible foods and portion sizes.
 - All numeric fields must be non-negative numbers.
 """
 
@@ -88,6 +92,7 @@ class GeminiFoodPrediction:
     density_g_per_cm3: Optional[float] = None
     food_box_2d: Optional[list[float]] = None
     plate_box_2d: Optional[list[float]] = None
+    plate_diameter_cm: Optional[float] = None
     container_type: Optional[str] = None
     items: list[GeminiFoodItem] = field(default_factory=list)
 
@@ -175,6 +180,18 @@ def _parse_container(val) -> Optional[str]:
     return cleaned if cleaned in ("plate", "bowl", "cup", "standalone") else None
 
 
+def _parse_plate_diameter_cm(val) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        d = float(val)
+        if 10.0 <= d <= 40.0:
+            return round(d, 1)
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
 def _parse_gemini_json(raw_text: str) -> GeminiFoodPrediction:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
@@ -224,6 +241,7 @@ def _parse_gemini_json(raw_text: str) -> GeminiFoodPrediction:
         density_g_per_cm3=_parse_density(data.get("density_g_per_cm3")),
         food_box_2d=_parse_box_2d(data.get("food_box_2d")),
         plate_box_2d=_parse_box_2d(data.get("plate_box_2d")),
+        plate_diameter_cm=_parse_plate_diameter_cm(data.get("plate_diameter_cm")),
         container_type=_parse_container(data.get("container_type")),
         items=parsed_items,
     )

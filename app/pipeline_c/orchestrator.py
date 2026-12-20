@@ -353,10 +353,19 @@ async def run_3dgs_pipeline_job(
             _, gemini_pred = await asyncio.gather(_run_stage2_task(), _run_gemini_task())
 
             # Refine scale with Gemini's 2D plate_box_2d via exact pinhole projection BEFORE Stage 3/4
+            eff_plate_diameter_cm = (
+                plate_diameter_cm
+                if (plate_diameter_cm and plate_diameter_cm > 5.0)
+                else (
+                    gemini_pred.plate_diameter_cm
+                    if (gemini_pred is not None and gemini_pred.plate_diameter_cm)
+                    else (25.0 if (gemini_pred is not None and gemini_pred.plate_box_2d) else None)
+                )
+            )
             if (
                 not use_dry_run
-                and plate_diameter_cm
-                and plate_diameter_cm > 5.0
+                and eff_plate_diameter_cm
+                and eff_plate_diameter_cm > 5.0
                 and gemini_pred is not None
                 and gemini_pred.plate_box_2d
             ):
@@ -388,7 +397,7 @@ async def run_3dgs_pipeline_job(
                                     pts_xyz,
                                     ref_name,
                                     gemini_pred.plate_box_2d,
-                                    plate_diameter_cm,
+                                    eff_plate_diameter_cm,
                                 )
                                 if ref_name
                                 else None
