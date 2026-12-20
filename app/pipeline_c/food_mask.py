@@ -391,16 +391,17 @@ def run_multiview_food_carving(
         return points_cm, colors_rgb
 
     pose_names = sorted(poses.keys())
-    mid_name = pose_names[len(pose_names) // 2]
+    # Match orchestrator.py's Gemini Vision frame (`extracted[0]`) so `food_box_2d` aligns accurately
+    ref_name = pose_names[0]
     step = max(1, len(pose_names) // max_keyframes)
     selected_names = pose_names[::step][:max_keyframes]
-    if mid_name not in selected_names:
-        selected_names.append(mid_name)
+    if ref_name not in selected_names:
+        selected_names.append(ref_name)
 
     inv = 1.0 / cm_per_unit
     pts_colmap: list[Point3D] = [(x * inv, y * inv, z * inv) for x, y, z in points_cm]
-    mid_pose = poses.get(mid_name)
-    mid_cam = cameras.get(mid_pose.camera_id) if mid_pose else None
+    ref_pose = poses.get(ref_name)
+    ref_cam = cameras.get(ref_pose.camera_id) if ref_pose else None
 
     masks_by_image: dict[str, object] = {}
     for name in selected_names:
@@ -410,15 +411,15 @@ def run_multiview_food_carving(
         bgr = cv2.imread(str(img_path))
         if bgr is None:
             continue
-        # Fix single-middle-frame bug: reproject 3D food box into every other keyframe!
-        if name == mid_name:
+        # Reproject 3D food box from `ref_name` into every other keyframe
+        if name == ref_name:
             box = food_box_2d
-        elif food_box_2d and mid_pose is not None and mid_cam is not None:
+        elif food_box_2d and ref_pose is not None and ref_cam is not None:
             dst_pose = poses.get(name)
             dst_cam = cameras.get(dst_pose.camera_id) if dst_pose else None
             box = (
                 project_3d_box_to_view_box_norm1000(
-                    pts_colmap, mid_cam, mid_pose, food_box_2d, dst_cam, dst_pose
+                    pts_colmap, ref_cam, ref_pose, food_box_2d, dst_cam, dst_pose
                 )
                 if (dst_pose is not None and dst_cam is not None)
                 else None

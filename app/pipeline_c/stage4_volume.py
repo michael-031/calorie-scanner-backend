@@ -452,9 +452,11 @@ def build_food_surface_mesh(
     span_u = max(max_u - min_u, 0.5)
     span_v = max(max_v - min_v, 0.5)
 
-    cell = max(span_u, span_v) / 64.0
-    inner_u = max(12, min(72, int(math.ceil(span_u / cell))))
-    inner_v = max(12, min(72, int(math.ceil(span_v / cell))))
+    # Target high-res 110/120 grid on dense TSDF clouds while clamping to point spacing on sparser clouds
+    density_cell = math.sqrt((span_u * span_v) / max(len(projected), 1)) * 0.85
+    cell = max(max(span_u, span_v) / 110.0, density_cell)
+    inner_u = max(16, min(120, int(math.ceil(span_u / cell))))
+    inner_v = max(16, min(120, int(math.ceil(span_v / cell))))
     # +3 gives a 1-cell zero-height apron around all sides so the food closes onto the plate
     nu = inner_u + 3
     nv = inner_v + 3
@@ -633,7 +635,7 @@ def compute_dimensions_and_preview(
     plane: tuple[float, float, float, float],
     *,
     food_colors: Optional[list[tuple[int, int, int]]] = None,
-    max_preview_points: int = 2400,
+    max_preview_points: int = 6000,
 ) -> tuple[dict[str, float], list[list[float]], dict[str, list]]:
     """Compute plate-aligned (length_cm, width_cm, height_cm), true-color points, and solid 3D mesh."""
     if not food_points:

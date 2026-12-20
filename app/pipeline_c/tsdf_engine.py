@@ -76,6 +76,7 @@ def _filter_depth_edges(depth_m, rel_grad_thresh: float = 0.04):
         import cv2  # type: ignore
 
         d = cv2.medianBlur(d, 3)
+        d = cv2.bilateralFilter(d, 5, 0.04, 5.0)
     except Exception:
         pass
 
