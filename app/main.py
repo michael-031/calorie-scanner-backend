@@ -83,6 +83,24 @@ def _has_module(name: str) -> bool:
     return importlib.util.find_spec(name) is not None
 
 
+def _has_cuda() -> bool:
+    try:
+        import torch  # type: ignore
+
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def _has_working_pycolmap() -> bool:
+    try:
+        import pycolmap  # type: ignore  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
 def _has_open3d_cuda() -> bool:
     try:
         import open3d as o3d  # type: ignore
@@ -94,6 +112,8 @@ def _has_open3d_cuda() -> bool:
 
 @app.get("/health", response_model=HealthResponse)
 async def health_check() -> HealthResponse:
+    cuda_ok = _has_cuda()
+    kornia_ok = _has_module("kornia")
     return HealthResponse(
         status="ok",
         dry_run_mode=settings.dry_run_mode,
@@ -107,11 +127,13 @@ async def health_check() -> HealthResponse:
             "gemini_vision": bool(settings.gemini_api_key.strip()),
             "ffmpeg": shutil.which("ffmpeg") is not None,
             "colmap": shutil.which("colmap") is not None,
-            "pycolmap": _has_module("pycolmap"),
-            "kornia": _has_module("kornia"),
+            "pycolmap": _has_working_pycolmap(),
+            "gpu_opencv_sfm": cuda_ok and kornia_ok and _has_module("cv2"),
+            "kornia": kornia_ok,
             "av": _has_module("av"),
             "scipy": _has_module("scipy"),
             "torch": _has_module("torch"),
+            "cuda": cuda_ok,
             "gsplat": _has_module("gsplat"),
             "open3d": _has_module("open3d"),
             "open3d_cuda": _has_open3d_cuda(),

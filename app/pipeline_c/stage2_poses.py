@@ -459,7 +459,10 @@ def _get_gpu_sfm_models():
         device = "cuda"
         # Prefer ALIKED (BSD-3) + LightGlue(aliked, Apache-2.0); fallback to DISK (Apache-2.0) + LightGlue(disk)
         if hasattr(KF, "ALIKED"):
-            extractor = KF.ALIKED(max_num_keypoints=1280).eval().to(device)
+            if hasattr(KF.ALIKED, "from_pretrained"):
+                extractor = KF.ALIKED.from_pretrained("aliked-n16", max_num_keypoints=1280).eval().to(device)
+            else:
+                extractor = KF.ALIKED(max_num_keypoints=1280).eval().to(device)
             matcher = KF.LightGlue("aliked").eval().to(device)
             name = "aliked_lightglue"
         else:
@@ -651,6 +654,291 @@ def run_gpu_pycolmap_sparse(
                 pass
 
 
+def _rotation_matrix_to_quat_wxyz(R) -> tuple[float, float, float, float]:
+    """Convert 3x3 rotation matrix to COLMAP unit quaternion (qw, qx, qy, qz)."""
+    tr = float(R[0, 0] + R[1, 1] + R[2, 2])
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = float(R[2, 1] - R[1, 2]) / s
+        qy = float(R[0, 2] - R[2, 0]) / s
+        qz = float(R[1, 0] - R[0, 1]) / s
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = math.sqrt(1.0 + float(R[0, 0] - R[1, 1] - R[2, 2])) * 2.0
+        qw = float(R[2, 1] - R[1, 2]) / s
+        qx = 0.25 * s
+        qy = float(R[0, 1] + R[1, 0]) / s
+        qz = float(R[0, 2] + R[2, 0]) / s
+    elif R[1, 1] > R[2, 2]:
+        s = math.sqrt(1.0 + float(R[1, 1] - R[0, 0] - R[2, 2])) * 2.0
+        qw = float(R[0, 2] - R[2, 0]) / s
+        qx = float(R[0, 1] + R[1, 0]) / s
+        qy = 0.25 * s
+        qz = float(R[1, 2] + R[2, 1]) / s
+    else:
+        s = math.sqrt(1.0 + float(R[2, 2] - R[0, 0] - R[1, 1])) * 2.0
+        qw = float(R[1, 0] - R[0, 1]) / s
+        qx = float(R[0, 2] + R[2, 0]) / s
+        qy = float(R[1, 2] + R[2, 1]) / s
+        qz = 0.25 * s
+    norm = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz) or 1.0
+    return (qw / norm, qx / norm, qy / norm, qz / norm)
+
+
+def run_gpu_opencv_sfm(
+    sfm_images_dir: Path,
+    work_dir: Path,
+    *,
+    reference_cm: float = 5.0,
+    marker_id: int = 0,
+    plate_diameter_cm: Optional[float] = None,
+) -> Optional[Path]:
+    """Native CUDA GPU SfM using Kornia ALIKED/DISK + LightGlue + OpenCV PnP/Triangulation.
+
+    Works on Windows & Linux with zero COLMAP CLI / pycolmap dependency (never blocked by Smart App Control).
+    """
+    from app.config import settings
+
+    if settings.sfm_backend.strip().lower() == "colmap":
+        return None
+    try:
+        import cv2  # type: ignore
+        import numpy as np  # type: ignore
+        import torch  # type: ignore
+
+        if not torch.cuda.is_available():
+            return None
+        extractor, matcher, algo_name = _get_gpu_sfm_models()
+    except Exception:
+        return None
+
+    img_paths = sorted(sfm_images_dir.glob("*.jpg"))
+    if len(img_paths) < 4:
+        return None
+
+    first = cv2.imread(str(img_paths[0]))
+    if first is None:
+        return None
+    h, w = first.shape[:2]
+    focal = 1.2 * float(max(w, h))
+    cx, cy = w / 2.0, h / 2.0
+    K = np.array([[focal, 0.0, cx], [0.0, focal, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+    try:
+        feats: list[tuple[object, object, object, object]] = []
+        img_rgbs: list[object] = []
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+            for p in img_paths:
+                bgr = cv2.imread(str(p))
+                if bgr is None:
+                    return None
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                img_rgbs.append(rgb)
+                ten = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).float().div_(255.0).to("cuda")
+                out = extractor(ten)
+                if isinstance(out, list):
+                    kp = out[0].keypoints.float()
+                    desc = out[0].descriptors.float()
+                elif isinstance(out, dict):
+                    kp = out["keypoints"][0].float()
+                    desc = out["descriptors"][0].float()
+                else:
+                    return None
+                kp_np = kp.detach().cpu().numpy().astype(np.float64)
+                feats.append((kp, desc, torch.tensor([w, h], device="cuda", dtype=torch.float32), kp_np))
+
+            n = len(img_paths)
+            pair_matches: dict[tuple[int, int], object] = {}
+            for i in range(n):
+                for off in (1, 2, 3):
+                    j = i + off
+                    if j >= n:
+                        continue
+                    kp0, desc0, sz0, _ = feats[i]
+                    kp1, desc1, sz1, _ = feats[j]
+                    if len(kp0) < 16 or len(kp1) < 16:
+                        continue
+                    res = matcher(
+                        {
+                            "image0": {"keypoints": kp0.unsqueeze(0), "descriptors": desc0.unsqueeze(0), "image_size": sz0.unsqueeze(0)},
+                            "image1": {"keypoints": kp1.unsqueeze(0), "descriptors": desc1.unsqueeze(0), "image_size": sz1.unsqueeze(0)},
+                        }
+                    )
+                    m = res["matches"][0]
+                    if len(m) >= 15:
+                        pair_matches[(i, j)] = m.detach().cpu().numpy().astype(np.int32)
+
+        def _triangulate_pair(idx_a: int, Ra, ta, idx_b: int, Rb, tb, matches_ab, pts3d_list, cols3d_list, obs_map):
+            P_a = K @ np.hstack([Ra, ta.reshape(3, 1)])
+            P_b = K @ np.hstack([Rb, tb.reshape(3, 1)])
+            kp_a = feats[idx_a][3]
+            kp_b = feats[idx_b][3]
+            unmatched = [
+                (int(ia), int(ib))
+                for ia, ib in matches_ab
+                if (idx_a, int(ia)) not in obs_map and (idx_b, int(ib)) not in obs_map
+            ]
+            if not unmatched:
+                return 0
+            pa = np.array([kp_a[ia] for ia, _ in unmatched], dtype=np.float64)
+            pb = np.array([kp_b[ib] for _, ib in unmatched], dtype=np.float64)
+            pts4 = cv2.triangulatePoints(P_a, P_b, pa.T, pb.T)
+            w_val = pts4[3]
+            valid_w = np.abs(w_val) > 1e-8
+            added = 0
+            rgb_a = img_rgbs[idx_a]
+            for k_i, (ia, ib) in enumerate(unmatched):
+                if not valid_w[k_i]:
+                    continue
+                X = (pts4[:3, k_i] / w_val[k_i]).astype(np.float64)
+                if not np.all(np.isfinite(X)):
+                    continue
+                xc_a = Ra @ X + ta.reshape(3)
+                xc_b = Rb @ X + tb.reshape(3)
+                if xc_a[2] <= 0.1 or xc_b[2] <= 0.1 or xc_a[2] > 200.0 or xc_b[2] > 200.0:
+                    continue
+                uv_a = (K @ xc_a)
+                uv_b = (K @ xc_b)
+                err_a = math.hypot(uv_a[0] / uv_a[2] - kp_a[ia, 0], uv_a[1] / uv_a[2] - kp_a[ia, 1])
+                err_b = math.hypot(uv_b[0] / uv_b[2] - kp_b[ib, 0], uv_b[1] / uv_b[2] - kp_b[ib, 1])
+                if err_a > 3.5 or err_b > 3.5:
+                    continue
+                pid = len(pts3d_list)
+                pts3d_list.append(X)
+                px = max(0, min(w - 1, int(round(kp_a[ia, 0]))))
+                py = max(0, min(h - 1, int(round(kp_a[ia, 1]))))
+                c = rgb_a[py, px]
+                cols3d_list.append((int(c[0]), int(c[1]), int(c[2])))
+                obs_map[(idx_a, ia)] = pid
+                obs_map[(idx_b, ib)] = pid
+                added += 1
+            return added
+
+        # Bootstrap initial pair (0, 2) or (0, 1) with strongest matches
+        init_j = 2 if (0, 2) in pair_matches and len(pair_matches[(0, 2)]) >= 25 else 1
+        if (0, init_j) not in pair_matches or len(pair_matches[(0, init_j)]) < 16:
+            return None
+        m0 = pair_matches[(0, init_j)]
+        pts0 = feats[0][3][m0[:, 0]]
+        pts1 = feats[init_j][3][m0[:, 1]]
+        E, emask = cv2.findEssentialMat(pts0, pts1, K, method=cv2.RANSAC, prob=0.999, threshold=1.5)
+        if E is None or emask is None:
+            return None
+        _, R_init, t_init, pmask = cv2.recoverPose(E, pts0, pts1, K, mask=emask)
+        R0 = np.eye(3, dtype=np.float64)
+        t0 = np.zeros(3, dtype=np.float64)
+
+        poses_reg: dict[int, tuple[object, object]] = {
+            0: (R0, t0),
+            init_j: (R_init.astype(np.float64), t_init.reshape(3).astype(np.float64)),
+        }
+        pts3d: list[object] = []
+        cols3d: list[tuple[int, int, int]] = []
+        obs_3d: dict[tuple[int, int], int] = {}
+
+        inlier_m0 = m0[pmask.ravel() > 0]
+        _triangulate_pair(0, R0, t0, init_j, poses_reg[init_j][0], poses_reg[init_j][1], inlier_m0, pts3d, cols3d, obs_3d)
+        if len(pts3d) < 12:
+            return None
+
+        # Incremental PnP registration for all remaining frames
+        order = [i for i in range(1, n) if i != init_j]
+        for idx in order:
+            obj_pts: list[object] = []
+            img_pts: list[object] = []
+            matched_kps: list[tuple[int, int]] = []
+            seen_kp: set[int] = set()
+            kp_cur = feats[idx][3]
+
+            for prev in range(max(0, idx - 3), min(n, idx + 3)):
+                if prev not in poses_reg:
+                    continue
+                if (prev, idx) in pair_matches:
+                    for ip, ic in pair_matches[(prev, idx)]:
+                        pid = obs_3d.get((prev, int(ip)))
+                        if pid is not None and int(ic) not in seen_kp:
+                            seen_kp.add(int(ic))
+                            obj_pts.append(pts3d[pid])
+                            img_pts.append(kp_cur[int(ic)])
+                            matched_kps.append((int(ic), pid))
+                elif (idx, prev) in pair_matches:
+                    for ic, ip in pair_matches[(idx, prev)]:
+                        pid = obs_3d.get((prev, int(ip)))
+                        if pid is not None and int(ic) not in seen_kp:
+                            seen_kp.add(int(ic))
+                            obj_pts.append(pts3d[pid])
+                            img_pts.append(kp_cur[int(ic)])
+                            matched_kps.append((int(ic), pid))
+
+            if len(obj_pts) < 8:
+                continue
+            ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+                np.asarray(obj_pts, dtype=np.float64),
+                np.asarray(img_pts, dtype=np.float64),
+                K,
+                None,
+                iterationsCount=300,
+                reprojectionError=3.5,
+                flags=cv2.SOLVEPNP_ITERATIVE,
+            )
+            if not ok or inliers is None or len(inliers) < 6:
+                continue
+            R_cur, _ = cv2.Rodrigues(rvec)
+            t_cur = tvec.reshape(3).astype(np.float64)
+            poses_reg[idx] = (R_cur.astype(np.float64), t_cur)
+            for inl in inliers.ravel():
+                ic, pid = matched_kps[int(inl)]
+                obs_3d[(idx, ic)] = pid
+
+            # Triangulate fresh landmarks with recent registered frames
+            for prev in (idx - 1, idx - 2):
+                if prev in poses_reg and (prev, idx) in pair_matches:
+                    Rp, tp = poses_reg[prev]
+                    _triangulate_pair(prev, Rp, tp, idx, R_cur, t_cur, pair_matches[(prev, idx)], pts3d, cols3d, obs_3d)
+
+        if len(poses_reg) < max(4, n // 2) or len(pts3d) < 30:
+            return None
+
+        # Export standard COLMAP TXT files so TSDF & Stage 4 consume them identically
+        model_dir = work_dir / "sparse" / "0"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        txt_dir = work_dir / "sparse_txt"
+        txt_dir.mkdir(parents=True, exist_ok=True)
+
+        (txt_dir / "cameras.txt").write_text(
+            "# Camera list with one line of data per camera:\n"
+            f"1 PINHOLE {w} {h} {focal:.6f} {focal:.6f} {cx:.6f} {cy:.6f}\n",
+            encoding="utf-8",
+        )
+        img_lines = ["# Image list with two lines of data per image:"]
+        for img_id, idx in enumerate(sorted(poses_reg.keys()), start=1):
+            Rm, tm = poses_reg[idx]
+            qw, qx, qy, qz = _rotation_matrix_to_quat_wxyz(Rm)
+            img_lines.append(
+                f"{img_id} {qw:.8f} {qx:.8f} {qy:.8f} {qz:.8f} {tm[0]:.8f} {tm[1]:.8f} {tm[2]:.8f} 1 {img_paths[idx].name}"
+            )
+            img_lines.append("")
+        (txt_dir / "images.txt").write_text("\n".join(img_lines) + "\n", encoding="utf-8")
+
+        pt_lines = ["# 3D point list with one line of data per point:"]
+        for pid, (X, (r, g, b)) in enumerate(zip(pts3d, cols3d), start=1):
+            pt_lines.append(f"{pid} {X[0]:.6f} {X[1]:.6f} {X[2]:.6f} {r} {g} {b} 0.5")
+        (txt_dir / "points3D.txt").write_text("\n".join(pt_lines) + "\n", encoding="utf-8")
+
+        _finalize_scale_json(
+            sfm_images_dir,
+            work_dir,
+            txt_dir,
+            reference_cm=reference_cm,
+            marker_id=marker_id,
+            plate_diameter_cm=plate_diameter_cm,
+            sfm_backend_used=f"gpu_opencv_{algo_name}",
+        )
+        return model_dir
+    except Exception:
+        return None
+
+
 def run_colmap_sparse(
     images_dir: Path,
     work_dir: Path,
@@ -666,7 +954,7 @@ def run_colmap_sparse(
     eff_sfm_frames = sfm_max_frames if sfm_max_frames is not None else settings.sfm_max_frames
     sfm_images_dir = _prepare_sfm_image_subset(images_dir, work_dir, eff_sfm_frames)
 
-    # Phase 2 GPU fast path (Kornia ALIKED/DISK + LightGlue + pycolmap on /dev/shm)
+    # Phase 2 GPU fast path 1: Kornia ALIKED/DISK + LightGlue + pycolmap on /dev/shm
     gpu_model = run_gpu_pycolmap_sparse(
         sfm_images_dir,
         work_dir,
@@ -676,6 +964,17 @@ def run_colmap_sparse(
     )
     if gpu_model is not None:
         return gpu_model
+
+    # Phase 2 GPU fast path 2: Kornia ALIKED/DISK + LightGlue + OpenCV PnP/Triangulation (Windows/no-COLMAP native!)
+    gpu_cv_model = run_gpu_opencv_sfm(
+        sfm_images_dir,
+        work_dir,
+        reference_cm=reference_cm,
+        marker_id=marker_id,
+        plate_diameter_cm=plate_diameter_cm,
+    )
+    if gpu_cv_model is not None:
+        return gpu_cv_model
 
     colmap = shutil.which("colmap")
     if not colmap:

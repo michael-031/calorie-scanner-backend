@@ -682,3 +682,42 @@ def test_speed_v1_1_health_capabilities_hot_cache_partial_result_and_frames_endp
     f_job = client.get(f"/api/v1/scan/{resp.json()['job_id']}", params={"mesh_format": "bin"}).json()
     assert f_job["status"] == "completed"
     assert f_job["result"]["digital_twin"]["mesh_bin"] is not None
+
+
+def test_gpu_opencv_sfm_rotation_quaternion_roundtrip(client):
+    import math
+    import numpy as np
+
+    from app.pipeline_c.colmap_io import CameraPose
+    from app.pipeline_c.stage2_poses import _rotation_matrix_to_quat_wxyz
+
+    health = client.get("/health").json()
+    assert "cuda" in health["capabilities"]
+    assert "gpu_opencv_sfm" in health["capabilities"]
+
+    # Identity, 90-deg axis rotations, 180-deg edge cases, and general 3D rotation
+    def rx(a: float):
+        c, s = math.cos(a), math.sin(a)
+        return np.array([[1, 0, 0], [0, c, -s], [0, s, c]], dtype=np.float64)
+
+    def ry(a: float):
+        c, s = math.cos(a), math.sin(a)
+        return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]], dtype=np.float64)
+
+    def rz(a: float):
+        c, s = math.cos(a), math.sin(a)
+        return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]], dtype=np.float64)
+
+    test_mats = [
+        np.eye(3, dtype=np.float64),
+        rx(math.pi / 2),
+        ry(math.pi),
+        rz(math.pi),
+        rx(math.pi),
+        rz(0.73) @ ry(-0.41) @ rx(1.19),
+    ]
+    for R in test_mats:
+        qw, qx, qy, qz = _rotation_matrix_to_quat_wxyz(R)
+        pose = CameraPose(image_id=1, name="f.jpg", camera_id=1, qvec=(qw, qx, qy, qz), t=(0.0, 0.0, 0.0))
+        R_rt = np.array(pose.rotation_matrix(), dtype=np.float64)
+        assert np.allclose(R, R_rt, atol=1e-6), f"Quaternion roundtrip mismatch:\n{R}\nvs\n{R_rt}"
