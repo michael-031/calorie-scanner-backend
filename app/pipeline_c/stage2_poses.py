@@ -750,7 +750,7 @@ def run_gpu_opencv_sfm(
             n = len(img_paths)
             pair_matches: dict[tuple[int, int], object] = {}
             for i in range(n):
-                for off in (1, 2, 3):
+                for off in (1, 2, 3, 4):
                     j = i + off
                     if j >= n:
                         continue
@@ -801,7 +801,7 @@ def run_gpu_opencv_sfm(
                 uv_b = (K @ xc_b)
                 err_a = math.hypot(uv_a[0] / uv_a[2] - kp_a[ia, 0], uv_a[1] / uv_a[2] - kp_a[ia, 1])
                 err_b = math.hypot(uv_b[0] / uv_b[2] - kp_b[ib, 0], uv_b[1] / uv_b[2] - kp_b[ib, 1])
-                if err_a > 3.5 or err_b > 3.5:
+                if err_a > 4.5 or err_b > 4.5:
                     continue
                 pid = len(pts3d_list)
                 pts3d_list.append(X)
@@ -814,89 +814,140 @@ def run_gpu_opencv_sfm(
                 added += 1
             return added
 
-        # Bootstrap initial pair (0, 2) or (0, 1) with strongest matches
-        init_j = 2 if (0, 2) in pair_matches and len(pair_matches[(0, 2)]) >= 25 else 1
-        if (0, init_j) not in pair_matches or len(pair_matches[(0, init_j)]) < 16:
-            return None
-        m0 = pair_matches[(0, init_j)]
-        pts0 = feats[0][3][m0[:, 0]]
-        pts1 = feats[init_j][3][m0[:, 1]]
-        E, emask = cv2.findEssentialMat(pts0, pts1, K, method=cv2.RANSAC, prob=0.999, threshold=1.5)
-        if E is None or emask is None:
-            return None
-        _, R_init, t_init, pmask = cv2.recoverPose(E, pts0, pts1, K, mask=emask)
-        R0 = np.eye(3, dtype=np.float64)
-        t0 = np.zeros(3, dtype=np.float64)
-
-        poses_reg: dict[int, tuple[object, object]] = {
-            0: (R0, t0),
-            init_j: (R_init.astype(np.float64), t_init.reshape(3).astype(np.float64)),
-        }
+        # Pick the best parallax seed pair across the entire clip (never hardcoded to frame 0)
+        seed_candidates = sorted(
+            pair_matches.items(),
+            key=lambda kv: (
+                1 if 2 <= (kv[0][1] - kv[0][0]) <= 3 else 0,
+                len(kv[1]),
+            ),
+            reverse=True,
+        )
+        poses_reg: dict[int, tuple[object, object]] = {}
         pts3d: list[object] = []
         cols3d: list[tuple[int, int, int]] = []
         obs_3d: dict[tuple[int, int], int] = {}
+        seed_a, seed_b = -1, -1
 
-        inlier_m0 = m0[pmask.ravel() > 0]
-        _triangulate_pair(0, R0, t0, init_j, poses_reg[init_j][0], poses_reg[init_j][1], inlier_m0, pts3d, cols3d, obs_3d)
-        if len(pts3d) < 12:
+        for (cand_a, cand_b), m0 in seed_candidates[:10]:
+            if len(m0) < 16:
+                continue
+            pts0 = feats[cand_a][3][m0[:, 0]]
+            pts1 = feats[cand_b][3][m0[:, 1]]
+            # Skip near-zero-parallax pairs (stationary camera)
+            disp = float(np.median(np.linalg.norm(pts0 - pts1, axis=1)))
+            if disp < 4.0:
+                continue
+            E, emask = cv2.findEssentialMat(pts0, pts1, K, method=cv2.RANSAC, prob=0.999, threshold=2.0)
+            if E is None or emask is None:
+                continue
+            _, R_init, t_init, pmask = cv2.recoverPose(E, pts0, pts1, K, mask=emask)
+            if pmask is None:
+                continue
+            R0 = np.eye(3, dtype=np.float64)
+            t0 = np.zeros(3, dtype=np.float64)
+            t_pts: list[object] = []
+            t_cols: list[tuple[int, int, int]] = []
+            t_obs: dict[tuple[int, int], int] = {}
+            inlier_m0 = m0[pmask.ravel() > 0]
+            _triangulate_pair(
+                cand_a,
+                R0,
+                t0,
+                cand_b,
+                R_init.astype(np.float64),
+                t_init.reshape(3).astype(np.float64),
+                inlier_m0,
+                t_pts,
+                t_cols,
+                t_obs,
+            )
+            if len(t_pts) >= 12:
+                seed_a, seed_b = cand_a, cand_b
+                poses_reg = {
+                    cand_a: (R0, t0),
+                    cand_b: (R_init.astype(np.float64), t_init.reshape(3).astype(np.float64)),
+                }
+                pts3d, cols3d, obs_3d = t_pts, t_cols, t_obs
+                break
+
+        if not poses_reg:
             return None
 
-        # Incremental PnP registration for all remaining frames
-        order = [i for i in range(1, n) if i != init_j]
-        for idx in order:
-            obj_pts: list[object] = []
-            img_pts: list[object] = []
-            matched_kps: list[tuple[int, int]] = []
-            seen_kp: set[int] = set()
-            kp_cur = feats[idx][3]
+        # Bidirectional incremental PnP registration (forward + backward from seed, with 2nd pass)
+        mid_order: list[int] = []
+        for idx in range(seed_a + 1, n):
+            if idx not in poses_reg:
+                mid_order.append(idx)
+        for idx in range(seed_a - 1, -1, -1):
+            if idx not in poses_reg:
+                mid_order.append(idx)
 
-            for prev in range(max(0, idx - 3), min(n, idx + 3)):
-                if prev not in poses_reg:
+        for _pass in range(2):
+            progressed = False
+            for idx in mid_order:
+                if idx in poses_reg:
                     continue
-                if (prev, idx) in pair_matches:
-                    for ip, ic in pair_matches[(prev, idx)]:
-                        pid = obs_3d.get((prev, int(ip)))
-                        if pid is not None and int(ic) not in seen_kp:
-                            seen_kp.add(int(ic))
-                            obj_pts.append(pts3d[pid])
-                            img_pts.append(kp_cur[int(ic)])
-                            matched_kps.append((int(ic), pid))
-                elif (idx, prev) in pair_matches:
-                    for ic, ip in pair_matches[(idx, prev)]:
-                        pid = obs_3d.get((prev, int(ip)))
-                        if pid is not None and int(ic) not in seen_kp:
-                            seen_kp.add(int(ic))
-                            obj_pts.append(pts3d[pid])
-                            img_pts.append(kp_cur[int(ic)])
-                            matched_kps.append((int(ic), pid))
+                obj_pts: list[object] = []
+                img_pts: list[object] = []
+                matched_kps: list[tuple[int, int]] = []
+                seen_kp: set[int] = set()
+                kp_cur = feats[idx][3]
 
-            if len(obj_pts) < 8:
-                continue
-            ok, rvec, tvec, inliers = cv2.solvePnPRansac(
-                np.asarray(obj_pts, dtype=np.float64),
-                np.asarray(img_pts, dtype=np.float64),
-                K,
-                None,
-                iterationsCount=300,
-                reprojectionError=3.5,
-                flags=cv2.SOLVEPNP_ITERATIVE,
-            )
-            if not ok or inliers is None or len(inliers) < 6:
-                continue
-            R_cur, _ = cv2.Rodrigues(rvec)
-            t_cur = tvec.reshape(3).astype(np.float64)
-            poses_reg[idx] = (R_cur.astype(np.float64), t_cur)
-            for inl in inliers.ravel():
-                ic, pid = matched_kps[int(inl)]
-                obs_3d[(idx, ic)] = pid
+                for prev in range(max(0, idx - 4), min(n, idx + 5)):
+                    if prev not in poses_reg:
+                        continue
+                    if (prev, idx) in pair_matches:
+                        for ip, ic in pair_matches[(prev, idx)]:
+                            pid = obs_3d.get((prev, int(ip)))
+                            if pid is not None and int(ic) not in seen_kp:
+                                seen_kp.add(int(ic))
+                                obj_pts.append(pts3d[pid])
+                                img_pts.append(kp_cur[int(ic)])
+                                matched_kps.append((int(ic), pid))
+                    elif (idx, prev) in pair_matches:
+                        for ic, ip in pair_matches[(idx, prev)]:
+                            pid = obs_3d.get((prev, int(ip)))
+                            if pid is not None and int(ic) not in seen_kp:
+                                seen_kp.add(int(ic))
+                                obj_pts.append(pts3d[pid])
+                                img_pts.append(kp_cur[int(ic)])
+                                matched_kps.append((int(ic), pid))
 
-            # Triangulate fresh landmarks with recent registered frames
-            for prev in (idx - 1, idx - 2):
-                if prev in poses_reg and (prev, idx) in pair_matches:
-                    Rp, tp = poses_reg[prev]
-                    _triangulate_pair(prev, Rp, tp, idx, R_cur, t_cur, pair_matches[(prev, idx)], pts3d, cols3d, obs_3d)
+                if len(obj_pts) < 6:
+                    continue
+                ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+                    np.asarray(obj_pts, dtype=np.float64),
+                    np.asarray(img_pts, dtype=np.float64),
+                    K,
+                    None,
+                    iterationsCount=300,
+                    reprojectionError=4.5,
+                    flags=cv2.SOLVEPNP_EPNP,
+                )
+                if not ok or inliers is None or len(inliers) < 6:
+                    continue
+                R_cur, _ = cv2.Rodrigues(rvec)
+                t_cur = tvec.reshape(3).astype(np.float64)
+                poses_reg[idx] = (R_cur.astype(np.float64), t_cur)
+                progressed = True
+                for inl in inliers.ravel():
+                    ic, pid = matched_kps[int(inl)]
+                    obs_3d[(idx, ic)] = pid
 
-        if len(poses_reg) < max(4, n // 2) or len(pts3d) < 30:
+                # Triangulate fresh landmarks with nearby registered frames in both directions
+                for nb in (idx - 1, idx - 2, idx + 1, idx + 2):
+                    if nb not in poses_reg:
+                        continue
+                    Rn, tn = poses_reg[nb]
+                    if (nb, idx) in pair_matches:
+                        _triangulate_pair(nb, Rn, tn, idx, R_cur, t_cur, pair_matches[(nb, idx)], pts3d, cols3d, obs_3d)
+                    elif (idx, nb) in pair_matches:
+                        _triangulate_pair(idx, R_cur, t_cur, nb, Rn, tn, pair_matches[(idx, nb)], pts3d, cols3d, obs_3d)
+            if not progressed:
+                break
+
+        if len(poses_reg) < max(3, min(4, n // 2)) or len(pts3d) < 20:
             return None
 
         # Export standard COLMAP TXT files so TSDF & Stage 4 consume them identically
@@ -978,6 +1029,18 @@ def run_colmap_sparse(
 
     colmap = shutil.which("colmap")
     if not colmap:
+        try:
+            import torch  # type: ignore
+
+            if torch.cuda.is_available() and settings.sfm_backend.strip().lower() != "colmap":
+                raise RuntimeError(
+                    "Could not reconstruct 3D camera poses from this video (low parallax or motion blur). "
+                    "Orbit smoothly around the plate for 3-5 seconds with steady lighting."
+                )
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
         raise RuntimeError("COLMAP not found on PATH. Run on Google Colab Pro or install COLMAP.")
 
     eff_features = min(max_features, settings.sfm_max_features) if settings.sfm_max_features > 0 else max_features
