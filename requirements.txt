@@ -17,7 +17,7 @@ pytest>=8.3.0
 # Pipeline C ML / 3D Apache-2.0 stack (install in Python 3.11 + CUDA 12.4 env / Colab / Modal)
 # torch==2.5.1+cu124
 # torchvision==0.20.1+cu124
-# transformers>=4.46.0  # depth-anything/Depth-Anything-V2-Metric-Hypersim-Small-hf (Apache-2.0)
+# transformers>=4.48,<5  # depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf (Apache-2.0; <5 avoids kernels._rust DLL)
 # open3d==0.18.0
 # trimesh>=4.5.0
 # opencv-python-headless>=4.10.0
