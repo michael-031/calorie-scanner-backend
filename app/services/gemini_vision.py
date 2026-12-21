@@ -268,7 +268,6 @@ async def analyze_food_with_gemini(
     if food_hint and food_hint.strip():
         prompt = f"{prompt}\nUser food hint: {food_hint.strip()}"
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
     payload = {
         "contents": [
             {
@@ -285,9 +284,22 @@ async def analyze_food_with_gemini(
     }
 
     client = get_http_client()
-    resp = await client.post(url, params={"key": key}, json=payload, timeout=timeout_s)
-    if resp.status_code != 200:
-        raise RuntimeError(f"Gemini API error ({resp.status_code}): {resp.text[:300]}")
+    candidate_models = [model_name]
+    if model_name != "gemini-2.5-flash":
+        candidate_models.append("gemini-2.5-flash")
+
+    last_err = ""
+    resp = None
+    for idx_m, cand_model in enumerate(candidate_models):
+        cand_url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent"
+        resp = await client.post(cand_url, params={"key": key}, json=payload, timeout=timeout_s)
+        if resp.status_code == 200:
+            break
+        last_err = f"Gemini API error ({resp.status_code}): {resp.text[:300]}"
+        if resp.status_code not in (429, 500, 502, 503, 504) or idx_m == len(candidate_models) - 1:
+            raise RuntimeError(last_err)
+    if resp is None or resp.status_code != 200:
+        raise RuntimeError(last_err or "Gemini API request failed.")
     body = resp.json()
 
     candidates = body.get("candidates") or []
