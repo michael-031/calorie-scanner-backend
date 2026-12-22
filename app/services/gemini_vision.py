@@ -283,28 +283,34 @@ async def analyze_food_with_gemini(
         },
     }
 
+    import asyncio
+
     client = get_http_client()
     candidate_models = [model_name]
-    for fb in ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite"):
+    for fb in ("gemini-3.5-flash-lite", "gemini-2.5-flash"):
         if fb not in candidate_models:
             candidate_models.append(fb)
+    # Retry primary model once after brief backoff before falling back (avoids transient 503/429)
+    attempts = [candidate_models[0], candidate_models[0], *candidate_models[1:]]
 
-    per_attempt_timeout = min(timeout_s, 10.0)
+    per_attempt_timeout = min(timeout_s, 18.0)
     last_err = ""
     resp = None
-    for idx_m, cand_model in enumerate(candidate_models):
+    for idx_m, cand_model in enumerate(attempts):
+        if idx_m == 1:
+            await asyncio.sleep(1.0)
         cand_url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent"
         try:
             resp = await client.post(cand_url, params={"key": key}, json=payload, timeout=per_attempt_timeout)
         except Exception as exc:
             last_err = f"Gemini request error ({cand_model}): {type(exc).__name__}: {exc}"
-            if idx_m == len(candidate_models) - 1:
+            if idx_m == len(attempts) - 1:
                 raise RuntimeError(last_err) from exc
             continue
         if resp.status_code == 200:
             break
         last_err = f"Gemini API error ({resp.status_code}): {resp.text[:300]}"
-        if resp.status_code not in (404, 429, 500, 502, 503, 504) or idx_m == len(candidate_models) - 1:
+        if resp.status_code not in (404, 429, 500, 502, 503, 504) or idx_m == len(attempts) - 1:
             raise RuntimeError(last_err)
     if resp is None or resp.status_code != 200:
         raise RuntimeError(last_err or "Gemini API request failed.")

@@ -593,7 +593,9 @@ async def run_3dgs_pipeline_job(
                                     init_cloud_path=tsdf_seed_path,
                                     use_depth_supervision=True,
                                 )
-                            stage3_out = cloud_path
+                            # Use the dense TSDF surface cloud for Stage 4 volume & Digital Twin mesh
+                            # so sparse MCMC Gaussian centers never under-count cm^3 or drop mesh faces
+                            stage3_out = tsdf_seed_path
                         else:
                             stage3_out = tsdf_seed_path
                             active_engine = "tsdf"
@@ -633,7 +635,7 @@ async def run_3dgs_pipeline_job(
                                     str(settings.max_gaussians),
                                 ],
                             )
-                            stage3_out = cloud_path
+                            stage3_out = tsdf_seed_path
                         else:
                             stage3_out = tsdf_seed_path
                             active_engine = "tsdf"
