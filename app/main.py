@@ -135,6 +135,7 @@ async def health_check() -> HealthResponse:
             "torch": _has_module("torch"),
             "cuda": cuda_ok,
             "gsplat": _has_module("gsplat"),
+            "fused_ssim": _has_module("fused_ssim"),
             "open3d": _has_module("open3d"),
             "open3d_cuda": _has_open3d_cuda(),
             "numpy": _has_module("numpy"),

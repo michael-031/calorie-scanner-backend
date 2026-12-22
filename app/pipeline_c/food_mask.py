@@ -138,8 +138,21 @@ def segment_food_mask_grabcut(
         fg_small = np.zeros((sh, sw), np.uint8)
         fg_small[y1 : y1 + rh, x1 : x1 + rw] = 1
 
-    full_mask = cv2.resize(fg_small, (w, h), interpolation=cv2.INTER_NEAREST)
-    return _erode_mask_px(full_mask.astype(bool), px=3)
+    full_mask = cv2.resize(fg_small, (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
+    if box_norm_1000 and len(box_norm_1000) == 4:
+        ymin, xmin, ymax, xmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in box_norm_1000]
+        bw = max(xmax - xmin, 0.02)
+        bh = max(ymax - ymin, 0.02)
+        pad_x, pad_y = 0.04 * bw, 0.04 * bh
+        bx1 = max(0, int(round((xmin - pad_x) * w)))
+        by1 = max(0, int(round((ymin - pad_y) * h)))
+        bx2 = min(w, int(round((xmax + pad_x) * w)))
+        by2 = min(h, int(round((ymax + pad_y) * h)))
+        clipped = np.zeros_like(full_mask, dtype=bool)
+        clipped[by1:by2, bx1:bx2] = full_mask[by1:by2, bx1:bx2]
+        if float(clipped.mean()) >= 0.01:
+            full_mask = clipped
+    return _erode_mask_px(full_mask, px=3)
 
 
 def _try_cloud_sam_mask(image_bgr, box_norm_1000: list[float]):
@@ -177,11 +190,46 @@ def _try_cloud_sam_mask(image_bgr, box_norm_1000: list[float]):
             inputs["original_sizes"].cpu(),
             inputs["reshaped_input_sizes"].cpu(),
         )
-        best_idx = int(torch.argmax(outputs.iou_scores[0, 0]).item())
-        mask = masks[0][0, best_idx].numpy().astype(bool)
-        cov = float(mask.mean())
-        if 0.01 <= cov <= 0.92:
-            return mask
+        import numpy as np  # type: ignore
+
+        cands = masks[0][0]
+        scores = outputs.iou_scores[0, 0]
+        box_mask = np.zeros((h, w), dtype=bool)
+        ix1, iy1 = max(0, int(round(x1))), max(0, int(round(y1)))
+        ix2, iy2 = min(w, int(round(x2))), min(h, int(round(y2)))
+        box_mask[iy1:iy2, ix1:ix2] = True
+        box_area = max(int(box_mask.sum()), 1)
+
+        best_mask = None
+        best_score = -1.0
+        n_cands = int(cands.shape[0])
+        for idx in range(n_cands):
+            m = cands[idx].numpy().astype(bool)
+            m_area = int(m.sum())
+            if m_area == 0:
+                continue
+            inter = int(np.logical_and(m, box_mask).sum())
+            union = m_area + box_area - inter
+            inside_frac = inter / float(m_area)
+            iou_box = inter / float(max(union, 1))
+            s = float(scores[idx].item()) * (0.35 + 0.65 * inside_frac) * (0.5 + 0.5 * iou_box)
+            if s > best_score:
+                best_score = s
+                best_mask = m
+
+        if best_mask is not None:
+            pad_x = 0.04 * (x2 - x1)
+            pad_y = 0.04 * (y2 - y1)
+            cx1 = max(0, int(round(x1 - pad_x)))
+            cy1 = max(0, int(round(y1 - pad_y)))
+            cx2 = min(w, int(round(x2 + pad_x)))
+            cy2 = min(h, int(round(y2 + pad_y)))
+            clipped = np.zeros_like(best_mask, dtype=bool)
+            clipped[cy1:cy2, cx1:cx2] = best_mask[cy1:cy2, cx1:cx2]
+            mask = clipped if float(clipped.mean()) >= 0.01 else best_mask
+            cov = float(mask.mean())
+            if 0.01 <= cov <= 0.92:
+                return mask
     except Exception:
         return None
     return None

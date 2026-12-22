@@ -119,3 +119,295 @@ def test_stage4_recovers_hemisphere_apple_volume(tmp_path: Path):
     result = estimate_volume_cm3(ply_path, scale_json, out_json, voxel_size_cm=0.4)
     true_vol = (2.0 / 3.0) * math.pi * (radius**3)  # 134.04 cm^3
     assert abs(result["volume_cm3"] - true_vol) / true_vol < 0.12
+
+
+def test_stage3_knn_scales_exp_lr_sh_roundtrip_and_gaussian_ssim():
+    import numpy as np
+    import pytest
+    torch = pytest.importorskip("torch")
+
+    from app.pipeline_c.stage3_gsplat import (
+        _ssim_loss,
+        compute_exp_lr,
+        compute_knn_initial_scales,
+        rgb_to_sh0,
+        sh0_to_rgb,
+    )
+
+    # k-NN scales: dense cluster points should get strictly smaller log-scales than an isolated outlier
+    dense = np.array(
+        [[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.02, 0.0], [0.02, 0.02, 0.0]],
+        dtype=np.float32,
+    )
+    outlier = np.array([[2.0, 2.0, 2.0]], dtype=np.float32)
+    pts = np.vstack([dense, outlier])
+    scales = compute_knn_initial_scales(pts, scene_radius=2.0, k=3)
+    assert scales.shape == (5, 3)
+    assert scales[0, 0] < scales[4, 0]
+
+    # Small point count fallback (< 4 points)
+    tiny_scales = compute_knn_initial_scales(pts[:2], scene_radius=1.0, k=3)
+    assert tiny_scales.shape == (2, 3)
+    assert np.all(np.isfinite(tiny_scales))
+
+    # Exponential LR schedule decays smoothly from lr_init to lr_final
+    lr_start = compute_exp_lr(0, 100, 1e-3, 1e-5)
+    lr_mid = compute_exp_lr(50, 100, 1e-3, 1e-5)
+    lr_end = compute_exp_lr(99, 100, 1e-3, 1e-5)
+    assert math.isclose(lr_start, 1e-3, rel_tol=1e-5)
+    assert math.isclose(lr_end, 1e-5, rel_tol=1e-5)
+    assert lr_end < lr_mid < lr_start
+
+    # SH0 RGB round-trip
+    rgb = torch.tensor([[0.0, 0.5, 1.0], [0.25, 0.75, 0.33]], dtype=torch.float32)
+    rgb_rt = sh0_to_rgb(rgb_to_sh0(rgb))
+    assert torch.allclose(rgb, rgb_rt, atol=1e-5)
+
+    # 11x11 separable Gaussian D-SSIM: ~0 for identical, >0.3 for inverted, differentiable
+    img = torch.rand((1, 3, 48, 48), dtype=torch.float32, requires_grad=True)
+    same_loss = _ssim_loss(img, img.detach())
+    assert float(same_loss.item()) < 1e-4
+
+    inv_loss = _ssim_loss(img, 1.0 - img.detach())
+    assert float(inv_loss.item()) > 0.3
+    inv_loss.backward()
+    assert img.grad is not None and torch.isfinite(img.grad).all()
+
+
+def test_stage3_gsplat_v2_hybrid_warm_start_mcmc_depth_and_npz_export(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+    import numpy as np
+    import pytest
+    torch = pytest.importorskip("torch")
+    from PIL import Image
+
+    from app.pipeline_c import stage3_gsplat as s3
+
+    # Build tiny synthetic COLMAP scene + 2 RGB frames + TSDF .npz warm-start seed cloud
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    for name, color in (("frame_0001.jpg", (210, 180, 140)), ("frame_0002.jpg", (200, 170, 130))):
+        arr = np.full((32, 32, 3), color, dtype=np.uint8)
+        Image.fromarray(arr).save(images_dir / name)
+
+    colmap_dir = tmp_path / "colmap"
+    txt_dir = colmap_dir / "sparse_txt"
+    txt_dir.mkdir(parents=True)
+    (txt_dir / "cameras.txt").write_text(
+        "# Camera list\n1 PINHOLE 32 32 40.0 40.0 16.0 16.0\n", encoding="utf-8"
+    )
+    (txt_dir / "images.txt").write_text(
+        "# Image list\n"
+        "1 1 0 0 0 0 0 2.0 1 frame_0001.jpg\n"
+        "16.0 16.0 -1\n"
+        "2 1 0 0 0 0.2 0 2.0 1 frame_0002.jpg\n"
+        "16.0 16.0 -1\n",
+        encoding="utf-8",
+    )
+    (txt_dir / "points3D.txt").write_text(
+        "# Sparse points\n"
+        "1 0.0 0.0 0.0 100 100 100 0.5\n"
+        "2 0.5 0.0 0.0 120 120 120 0.5\n",
+        encoding="utf-8",
+    )
+
+    seed_npz = tmp_path / "tsdf_seed.npz"
+    rng = np.random.default_rng(7)
+    seed_xyz = rng.uniform(-0.3, 0.3, size=(64, 3)).astype(np.float32)
+    seed_rgb = np.full((64, 3), [215, 185, 145], dtype=np.uint8)
+    np.savez_compressed(str(seed_npz), xyz=seed_xyz, rgb=seed_rgb)
+
+    # Mock aligned depth maps in COLMAP units
+    monkeypatch.setattr(
+        s3,
+        "_prepare_aligned_colmap_depths",
+        lambda *_args, **_kwargs: {
+            "frame_0001.jpg": np.full((32, 32), 2.0, dtype=np.float32),
+            "frame_0002.jpg": np.full((32, 32), 2.0, dtype=np.float32),
+        },
+    )
+
+    for strat_name in ("mcmc", "default"):
+        calls = {"render_modes": [], "pre_backward": 0, "post_backward": 0, "means_lrs": []}
+        opt_keys_seen: list[list[str]] = []
+
+        def fake_rasterization(
+            *, means, quats, scales, opacities, colors, viewmats, Ks, width, height,
+            sh_degree=None, render_mode="RGB", packed=True, absgrad=False,
+        ):
+            calls["render_modes"].append(render_mode)
+            base_c = colors[:, 0, :] if colors.ndim == 3 else colors
+            avg_c = (base_c.mean(dim=0) * s3.SH_C0 + 0.5) if sh_degree is not None else base_c.mean(dim=0)
+            rgb_img = avg_c.view(1, 1, 1, 3).expand(1, height, width, 3)
+            # Couple means, scales, quats, and opacities differentiably
+            offset = (means.mean() + scales.mean() + quats.mean() + opacities.mean()) * 1e-3
+            rgb_img = rgb_img + offset
+            alpha = torch.ones((1, height, width, 1), dtype=torch.float32, device=means.device)
+            if render_mode == "RGB+ED":
+                depth = (torch.full((1, height, width, 1), 2.0, dtype=torch.float32, device=means.device) + means.mean() * 0.01)
+                renders = torch.cat([rgb_img, depth], dim=-1)
+            else:
+                renders = rgb_img
+            info = {"radii": torch.ones((1, means.shape[0], 2), dtype=torch.float32, device=means.device)}
+            return renders, alpha, info
+
+        class FakeMCMCStrategy:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def check_sanity(self, params, optimizers):
+                assert "means" in params and "means" in optimizers
+
+            def initialize_state(self):
+                return {"init": True}
+
+            def step_post_backward(self, *, params, optimizers, state, step, info, lr):
+                calls["post_backward"] += 1
+                calls["means_lrs"].append(lr)
+                opt_keys_seen.append(sorted(optimizers.keys()))
+
+        class FakeDefaultStrategy:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def check_sanity(self, params, optimizers):
+                assert "means" in params and "means" in optimizers
+
+            def initialize_state(self, scene_scale=1.0):
+                return {"scene_scale": scene_scale}
+
+            def step_pre_backward(self, *, params, optimizers, state, step, info):
+                calls["pre_backward"] += 1
+
+            def step_post_backward(self, *, params, optimizers, state, step, info, packed=True):
+                calls["post_backward"] += 1
+                calls["means_lrs"].append(optimizers["means"].param_groups[0]["lr"])
+                opt_keys_seen.append(sorted(optimizers.keys()))
+
+        fake_gsplat = types.ModuleType("gsplat")
+        fake_gsplat.rasterization = fake_rasterization
+        fake_strategy = types.ModuleType("gsplat.strategy")
+        fake_strategy.MCMCStrategy = FakeMCMCStrategy
+        fake_strategy.DefaultStrategy = FakeDefaultStrategy
+
+        monkeypatch.setitem(sys.modules, "gsplat", fake_gsplat)
+        monkeypatch.setitem(sys.modules, "gsplat.strategy", fake_strategy)
+
+        out_npz = tmp_path / f"cloud_{strat_name}.npz"
+        res_path = s3.run_gsplat_reconstruction(
+            images_dir,
+            colmap_dir,
+            out_npz,
+            iterations=12,
+            max_gaussians=1000,
+            sh_degree=1,
+            strategy_name=strat_name,
+            init_cloud_path=seed_npz,
+            use_depth_supervision=True,
+            device_override="cpu",
+        )
+        assert res_path == out_npz and out_npz.exists()
+        with np.load(str(out_npz)) as saved:
+            assert np.all(np.isfinite(saved["xyz"]))
+            assert saved["rgb"].dtype == np.uint8
+            assert saved["xyz"].shape == (64, 3)
+
+        meta = json.loads((tmp_path / "gsplat_meta.json").read_text(encoding="utf-8"))
+        assert meta["init_source"] == "tsdf_warm_start"
+        assert meta["depth_supervised"] is True
+        assert meta["sh_degree"] == 1
+        assert meta["strategy"] == strat_name
+        assert meta["stopped_step"] == 12
+        assert all(m == "RGB+ED" for m in calls["render_modes"])
+        assert calls["post_backward"] == 12
+        if strat_name == "default":
+            assert calls["pre_backward"] == 12
+        assert calls["means_lrs"][-1] < calls["means_lrs"][0]
+        assert all("sh0" in keys and "shN" in keys and "means" in keys for keys in opt_keys_seen)
+
+
+def test_orchestrator_select_3d_engine_and_hybrid_inprocess_routing(tmp_path: Path, monkeypatch):
+    import asyncio
+    import numpy as np
+
+    from app.config import settings
+    from app.pipeline_c import orchestrator as orch
+    from app.pipeline_c import stage2_poses, stage3_gsplat, stage4_volume, tsdf_engine
+
+    assert orch._select_3d_engine("hybrid") == "hybrid"
+    assert orch._select_3d_engine("gsplat") == "gsplat"
+    assert orch._select_3d_engine("tsdf") == "tsdf"
+
+    monkeypatch.setattr(settings, "dry_run_mode", False)
+    monkeypatch.setattr(settings, "pipeline_exec_mode", "inprocess")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    (frames_dir / "frame_0001.jpg").write_bytes(b"\xff\xd8\xff\xe0fake")
+
+    invocations: list[tuple[str, str, str | None]] = []
+
+    def fake_poses(fdir, colmap_dir, **_kwargs):
+        (colmap_dir / "sparse_txt").mkdir(parents=True, exist_ok=True)
+        (colmap_dir / "scale.json").write_text(json.dumps({"cm_per_colmap_unit": 1.0, "method": "aruco_triangulation"}), encoding="utf-8")
+
+    def fake_tsdf(_fdir, _cdir, out_npz, _scale, **_kwargs):
+        invocations.append(("tsdf", Path(out_npz).name, None))
+        np.savez_compressed(str(out_npz), xyz=np.zeros((10, 3), dtype=np.float32), rgb=np.full((10, 3), 200, dtype=np.uint8))
+        return out_npz
+
+    def fake_gsplat(_fdir, _cdir, out_path, **kwargs):
+        init_p = kwargs.get("init_cloud_path")
+        invocations.append(("gsplat", Path(out_path).name, Path(init_p).name if init_p else None))
+        np.savez_compressed(str(out_path), xyz=np.zeros((10, 3), dtype=np.float32), rgb=np.full((10, 3), 200, dtype=np.uint8))
+        return out_path
+
+    def fake_vol(_cloud, _scale, _out_json, **_kwargs):
+        return {
+            "volume_cm3": 120.0,
+            "dimensions_cm": {"length_cm": 6.0, "width_cm": 6.0, "height_cm": 4.0},
+            "preview_points": [],
+            "mesh": {"vertices": [], "faces": []},
+        }
+
+    monkeypatch.setattr(stage2_poses, "run_colmap_sparse", fake_poses)
+    monkeypatch.setattr(tsdf_engine, "run_tsdf_reconstruction", fake_tsdf)
+    monkeypatch.setattr(stage3_gsplat, "run_gsplat_reconstruction", fake_gsplat)
+    monkeypatch.setattr(stage4_volume, "estimate_volume_cm3", fake_vol)
+    monkeypatch.setattr(orch, "_has_tsdf_deps", lambda: True)
+    monkeypatch.setattr(orch, "_run_module_subprocess", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("subprocess should not be called")))
+
+    # Case 1: engine="hybrid" with gsplat available -> TSDF seed -> warm-start 3DGS .npz in-process
+    invocations.clear()
+    monkeypatch.setattr(orch, "_has_gsplat_cuda", lambda: True)
+    est_hyb = asyncio.run(
+        orch.run_3dgs_pipeline_job(
+            "hyb01", tmp_path / "v.mp4", food_label="apple", dry_run=False, engine="hybrid", pre_extracted_frames_dir=frames_dir
+        )
+    )
+    assert est_hyb.volume_cm3 == 120.0
+    assert invocations == [("tsdf", "tsdf_seed.npz", None), ("gsplat", "cloud.npz", "tsdf_seed.npz")]
+
+    # Case 2: engine="hybrid" without gsplat -> gracefully falls back to TSDF cloud
+    invocations.clear()
+    monkeypatch.setattr(orch, "_has_gsplat_cuda", lambda: False)
+    est_fb = asyncio.run(
+        orch.run_3dgs_pipeline_job(
+            "hyb02", tmp_path / "v.mp4", food_label="apple", dry_run=False, engine="hybrid", pre_extracted_frames_dir=frames_dir
+        )
+    )
+    assert "3D engine: tsdf" in (est_fb.notes or "")
+    assert invocations == [("tsdf", "tsdf_seed.npz", None)]
+
+    # Case 3: engine="gsplat" runs in-process with .npz output & TSDF warm-start (no splat.ply subprocess!)
+    invocations.clear()
+    monkeypatch.setattr(settings, "gsplat_warm_start_tsdf", True)
+    est_gs = asyncio.run(
+        orch.run_3dgs_pipeline_job(
+            "gs01", tmp_path / "v.mp4", food_label="apple", dry_run=False, engine="gsplat", pre_extracted_frames_dir=frames_dir
+        )
+    )
+    assert est_gs.volume_cm3 == 120.0
+    assert invocations == [("tsdf", "tsdf_seed.npz", None), ("gsplat", "cloud.npz", "tsdf_seed.npz")]

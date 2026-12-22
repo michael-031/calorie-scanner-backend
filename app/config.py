@@ -41,7 +41,14 @@ class Settings(BaseSettings):
     gsplat_iterations: int = 800  # Accelerated visualization-only Engine B default
     max_gaussians: int = 200_000
     colmap_max_features: int = 2048
-    default_3d_engine: str = "auto"  # auto | tsdf | gsplat
+    default_3d_engine: str = "auto"  # auto | tsdf | gsplat | hybrid
+    gsplat_strategy: str = "mcmc"  # mcmc | default
+    gsplat_mcmc_cap: int = 60_000
+    gsplat_sh_degree: int = 1
+    gsplat_depth_weight: float = 0.1
+    gsplat_scale_reg_weight: float = 0.05
+    gsplat_opacity_reg_weight: float = 0.01
+    gsplat_warm_start_tsdf: bool = True
     pipeline_exec_mode: str = "inprocess"  # inprocess | subprocess
     sfm_max_frames: int = 18
     sfm_max_features: int = 1280

@@ -296,7 +296,7 @@ def _build_gemini_preview_estimate(pred: GeminiFoodPrediction) -> NutritionEstim
 
 def _select_3d_engine(requested: Optional[str]) -> str:
     choice = (requested or settings.default_3d_engine or "auto").strip().lower()
-    if choice in ("tsdf", "gsplat"):
+    if choice in ("tsdf", "gsplat", "hybrid"):
         return choice
     # Auto defaults to Engine A (Apache-2.0 DAv2-Small + Open3D TSDF) when Open3D+transformers available
     try:
@@ -305,6 +305,25 @@ def _select_3d_engine(requested: Optional[str]) -> str:
         return "tsdf"
     except ImportError:
         return "gsplat"
+
+
+def _has_tsdf_deps() -> bool:
+    try:
+        import open3d  # type: ignore  # noqa: F401
+        import transformers  # type: ignore  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _has_gsplat_cuda() -> bool:
+    try:
+        import gsplat  # type: ignore  # noqa: F401
+        import torch  # type: ignore
+
+        return bool(torch.cuda.is_available())
+    except ImportError:
+        return False
 
 
 async def run_3dgs_pipeline_job(
@@ -507,10 +526,11 @@ async def run_3dgs_pipeline_job(
                 else container_type
             )
 
-            # Stage 3: Engine A (Pose + DAv2-Small + TSDF, default) or Engine B (optional visual gsplat)
+            # Stage 3: Engine A (TSDF, default), Hybrid (TSDF warm-start -> 3DGS), or Engine B (gsplat)
             update_job_stage(job_id, status=JobStatus.RUNNING, stage=PipelineStage.TRAIN_GSPLAT, progress_pct=70, spans=spans)
             active_engine = _select_3d_engine(engine)
             stage3_out = cloud_path
+            tsdf_seed_path = run_dir / "tsdf_seed.npz"
             with trace_stage("train_gsplat", job_id=job_id, trace_id=tid, spans_out=spans):
                 if use_dry_run:
                     await asyncio.sleep(0.01)
@@ -545,24 +565,152 @@ async def run_3dgs_pipeline_job(
                                 str(tsdf_kf),
                             ],
                         )
+                elif active_engine == "hybrid":
+                    tsdf_kf = min(20, max(12, settings.sfm_max_frames))
+                    if use_inprocess:
+                        from app.pipeline_c.tsdf_engine import run_tsdf_reconstruction
+
+                        async with _GPU_SEMAPHORE:
+                            await asyncio.to_thread(
+                                run_tsdf_reconstruction,
+                                frames_dir,
+                                colmap_dir,
+                                tsdf_seed_path,
+                                colmap_dir / "scale.json",
+                                max_keyframes=tsdf_kf,
+                            )
+                        if _has_gsplat_cuda():
+                            from app.pipeline_c.stage3_gsplat import run_gsplat_reconstruction
+
+                            async with _GPU_SEMAPHORE:
+                                await asyncio.to_thread(
+                                    run_gsplat_reconstruction,
+                                    frames_dir,
+                                    colmap_dir,
+                                    cloud_path,
+                                    iterations=min(settings.gsplat_iterations, 500),
+                                    max_gaussians=settings.max_gaussians,
+                                    init_cloud_path=tsdf_seed_path,
+                                    use_depth_supervision=True,
+                                )
+                            stage3_out = cloud_path
+                        else:
+                            stage3_out = tsdf_seed_path
+                            active_engine = "tsdf"
+                    else:
+                        await asyncio.to_thread(
+                            _run_module_subprocess,
+                            "app.pipeline_c.tsdf_engine",
+                            [
+                                "--images-dir",
+                                str(frames_dir),
+                                "--colmap-dir",
+                                str(colmap_dir),
+                                "--scale-json",
+                                str(colmap_dir / "scale.json"),
+                                "--out-npz",
+                                str(tsdf_seed_path),
+                                "--max-keyframes",
+                                str(tsdf_kf),
+                            ],
+                        )
+                        if _has_gsplat_cuda():
+                            await asyncio.to_thread(
+                                _run_module_subprocess,
+                                "app.pipeline_c.stage3_gsplat",
+                                [
+                                    "--images-dir",
+                                    str(frames_dir),
+                                    "--colmap-dir",
+                                    str(colmap_dir),
+                                    "--out-ply",
+                                    str(cloud_path),
+                                    "--init-cloud",
+                                    str(tsdf_seed_path),
+                                    "--iterations",
+                                    str(min(settings.gsplat_iterations, 500)),
+                                    "--max-gaussians",
+                                    str(settings.max_gaussians),
+                                ],
+                            )
+                            stage3_out = cloud_path
+                        else:
+                            stage3_out = tsdf_seed_path
+                            active_engine = "tsdf"
                 else:
-                    stage3_out = ply_fallback
-                    await asyncio.to_thread(
-                        _run_module_subprocess,
-                        "app.pipeline_c.stage3_gsplat",
-                        [
+                    init_cloud: Optional[Path] = None
+                    if settings.gsplat_warm_start_tsdf and _has_tsdf_deps():
+                        tsdf_kf = min(20, max(12, settings.sfm_max_frames))
+                        try:
+                            if use_inprocess:
+                                from app.pipeline_c.tsdf_engine import run_tsdf_reconstruction
+
+                                async with _GPU_SEMAPHORE:
+                                    await asyncio.to_thread(
+                                        run_tsdf_reconstruction,
+                                        frames_dir,
+                                        colmap_dir,
+                                        tsdf_seed_path,
+                                        colmap_dir / "scale.json",
+                                        max_keyframes=tsdf_kf,
+                                    )
+                            else:
+                                await asyncio.to_thread(
+                                    _run_module_subprocess,
+                                    "app.pipeline_c.tsdf_engine",
+                                    [
+                                        "--images-dir",
+                                        str(frames_dir),
+                                        "--colmap-dir",
+                                        str(colmap_dir),
+                                        "--scale-json",
+                                        str(colmap_dir / "scale.json"),
+                                        "--out-npz",
+                                        str(tsdf_seed_path),
+                                        "--max-keyframes",
+                                        str(tsdf_kf),
+                                    ],
+                                )
+                            if tsdf_seed_path.exists():
+                                init_cloud = tsdf_seed_path
+                        except Exception:
+                            init_cloud = None
+
+                    if use_inprocess:
+                        from app.pipeline_c.stage3_gsplat import run_gsplat_reconstruction
+
+                        async with _GPU_SEMAPHORE:
+                            await asyncio.to_thread(
+                                run_gsplat_reconstruction,
+                                frames_dir,
+                                colmap_dir,
+                                cloud_path,
+                                iterations=settings.gsplat_iterations,
+                                max_gaussians=settings.max_gaussians,
+                                init_cloud_path=init_cloud,
+                                use_depth_supervision=True,
+                            )
+                    else:
+                        s3_args = [
                             "--images-dir",
                             str(frames_dir),
                             "--colmap-dir",
                             str(colmap_dir),
                             "--out-ply",
-                            str(ply_fallback),
+                            str(cloud_path),
                             "--iterations",
                             str(settings.gsplat_iterations),
                             "--max-gaussians",
                             str(settings.max_gaussians),
-                        ],
-                    )
+                        ]
+                        if init_cloud is not None:
+                            s3_args.extend(["--init-cloud", str(init_cloud)])
+                        await asyncio.to_thread(
+                            _run_module_subprocess,
+                            "app.pipeline_c.stage3_gsplat",
+                            s3_args,
+                        )
+                    stage3_out = cloud_path
                 maybe_evict_models()
 
             # Stage 4: Vectorized Multi-Cluster 3D Segmentation & Volume estimation (cm^3)

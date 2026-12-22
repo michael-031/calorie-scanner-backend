@@ -943,6 +943,52 @@ def trim_plate_apron_points(
     apron_r_thresh = 0.65 * r95
     apron_h_thresh = 0.18 * h_max
 
+    def _rgb_dist(c1: tuple[float, float, float], c2: tuple[float, float, float]) -> float:
+        return math.sqrt((c1[0] - c2[0]) ** 2 + (c1[1] - c2[1]) ** 2 + (c1[2] - c2[2]) ** 2)
+
+    def _median_rgb(cols: list[tuple[int, int, int]]) -> tuple[float, float, float]:
+        n = len(cols)
+        mid = n // 2
+        rs = sorted(c[0] for c in cols)
+        gs = sorted(c[1] for c in cols)
+        bs = sorted(c[2] for c in cols)
+        return (float(rs[mid]), float(gs[mid]), float(bs[mid]))
+
+    # 360° encircling raised plate-rim detection (safe for one-sided multi-item side dishes)
+    rim_active = False
+    rim_outer_r = 0.0
+    rim_inner_r = 0.0
+    rim_color_distinct = False
+    core_rgb = (220.0, 220.0, 220.0)
+    rim_rgb = (220.0, 220.0, 220.0)
+
+    core_radii: list[float] = []
+    core_cols: list[tuple[int, int, int]] = []
+    for col, (u, v, h) in zip(food_colors, uvh):
+        if h >= 0.45 * h_max:
+            core_radii.append(math.hypot(u - cu, v - cv))
+            core_cols.append(col)
+
+    if len(core_radii) >= 10:
+        core_radii.sort()
+        r_core = core_radii[min(len(core_radii) - 1, int(0.90 * len(core_radii)))]
+        core_rgb = _median_rgb(core_cols)
+        rim_outer_r = max(0.72 * r95, r_core * 1.20, 6.0)
+        rim_inner_r = max(r_core * 0.88, 4.0)
+        sectors: set[int] = set()
+        outer_low_cols: list[tuple[int, int, int]] = []
+        for col, (u, v, h) in zip(food_colors, uvh):
+            r = math.hypot(u - cu, v - cv)
+            if r > rim_outer_r and h < 0.45 * h_max:
+                ang = math.atan2(v - cv, u - cu)
+                sec = int(((ang + math.pi) / (2.0 * math.pi)) * 12.0) % 12
+                sectors.add(sec)
+                outer_low_cols.append(col)
+        if len(sectors) >= 6 and outer_low_cols:
+            rim_active = True
+            rim_rgb = _median_rgb(outer_low_cols)
+            rim_color_distinct = _rgb_dist(rim_rgb, core_rgb) >= 35.0
+
     trimmed_pts: list[Point3D] = []
     trimmed_cols: list[tuple[int, int, int]] = []
     for pt, col, (u, v, h) in zip(food_pts, food_colors, uvh):
@@ -951,6 +997,17 @@ def trim_plate_apron_points(
             continue
         if r > apron_r_thresh and h < apron_h_thresh:
             continue
+        if rim_active:
+            col_f = (float(col[0]), float(col[1]), float(col[2]))
+            if rim_color_distinct:
+                # Color-distinct plate rim: strip rim-colored points without shaving off valid food skirt
+                if r > rim_inner_r and h < 0.55 * h_max:
+                    if _rgb_dist(col_f, rim_rgb) <= 55.0 and _rgb_dist(col_f, core_rgb) > 45.0:
+                        continue
+                if r > rim_outer_r and h < 0.45 * h_max and _rgb_dist(col_f, core_rgb) > 45.0:
+                    continue
+            elif r > rim_outer_r and h < 0.45 * h_max:
+                continue
         trimmed_pts.append(pt)
         trimmed_cols.append(col)
 
