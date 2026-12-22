@@ -554,12 +554,16 @@ def run_gsplat_reconstruction(
     else:
         lr_map["colors"] = 2.5e-3
 
-    def _build_opt(param: torch.nn.Parameter, lr: float):
+    def _build_opt(name: str, param: torch.nn.Parameter, lr: float):
         if use_selective:
-            return selective_adam_cls([param], lr=lr, eps=1e-15)  # type: ignore[misc]
-        return torch.optim.Adam([param], lr=lr, eps=1e-15, fused=(device.type == "cuda"))
+            return selective_adam_cls(
+                params=[{"params": [param], "lr": lr, "name": name}],
+                eps=1e-15,
+                betas=(0.9, 0.999),
+            )  # type: ignore[misc]
+        return torch.optim.Adam([{"params": [param], "lr": lr, "name": name}], eps=1e-15, fused=(device.type == "cuda"))
 
-    optimizers = {name: _build_opt(param, lr_map[name]) for name, param in params.items()}
+    optimizers = {name: _build_opt(name, param, lr_map[name]) for name, param in params.items()}
 
     # Strategy setup: MCMCStrategy (fixed VRAM cap) or DefaultStrategy (AbsGS)
     refine_start = min(100, max(25, iterations // 8))
@@ -693,20 +697,25 @@ def run_gsplat_reconstruction(
 
         loss.backward()
 
-        # Step optimizers (SelectiveAdam uses visibility mask when available)
+        # Step optimizers (SelectiveAdam requires a 1D bool visibility mask of shape [N])
         visibility = None
-        if use_selective and isinstance(info, dict) and "radii" in info:
-            radii = info["radii"]
-            if radii.ndim == 2:
-                visibility = (radii > 0).any(dim=-1)
-            elif radii.ndim == 3:
-                visibility = (radii > 0).any(dim=(0, -1))
-            if visibility is not None and visibility.shape[0] != params["means"].shape[0]:
-                visibility = None
+        if use_selective:
+            n_g = int(params["means"].shape[0])
+            if isinstance(info, dict) and info.get("gaussian_ids") is not None:
+                visibility = torch.zeros(n_g, dtype=torch.bool, device=device)
+                visibility[info["gaussian_ids"]] = True
+            elif isinstance(info, dict) and "radii" in info:
+                radii = info["radii"]
+                if radii.ndim == 2 and radii.shape[0] == n_g:
+                    visibility = (radii > 0).any(dim=-1)
+                elif radii.ndim == 3 and radii.shape[1] == n_g:
+                    visibility = (radii > 0).any(dim=(0, -1))
+            if visibility is None or visibility.shape[0] != n_g:
+                visibility = torch.ones(n_g, dtype=torch.bool, device=device)
 
         for opt in optimizers.values():
-            if use_selective and visibility is not None:
-                opt.step(visibility)
+            if use_selective:
+                opt.step(visibility=visibility)
             else:
                 opt.step()
             opt.zero_grad(set_to_none=True)
