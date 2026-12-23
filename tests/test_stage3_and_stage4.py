@@ -411,3 +411,112 @@ def test_orchestrator_select_3d_engine_and_hybrid_inprocess_routing(tmp_path: Pa
     )
     assert est_gs.volume_cm3 == 120.0
     assert invocations == [("tsdf", "tsdf_seed.npz", None), ("gsplat", "cloud.npz", "tsdf_seed.npz")]
+
+
+def test_orient_plane_toward_cameras_prevents_upside_down_flip(tmp_path: Path):
+    from app.pipeline_c.stage4_volume import _orient_plane_toward_cameras
+
+    colmap_dir = tmp_path / "colmap"
+    txt_dir = colmap_dir / "sparse_txt"
+    txt_dir.mkdir(parents=True)
+    # Camera at world C = (0, 0, -5) when R=I and t=(0, 0, 5)
+    (txt_dir / "images.txt").write_text(
+        "# Image list\n"
+        "1 1 0 0 0 0 0 5.0 1 frame_0001.jpg\n"
+        "16.0 16.0 -1\n"
+        "2 1 0 0 0 0.2 0 5.0 1 frame_0002.jpg\n"
+        "16.0 16.0 -1\n",
+        encoding="utf-8",
+    )
+    # Plane z = 0 with normal pointing AWAY from camera (+z).
+    # At C = (0, 0, -5), 0*x + 0*y + 1*z + 0 = -5 < 0 -> must flip to (0, 0, -1, 0).
+    flipped = _orient_plane_toward_cameras(0.0, 0.0, 1.0, 0.0, colmap_dir, cm_per_unit=10.0)
+    assert flipped == (0.0, 0.0, -1.0, -0.0)
+
+    # Normal already pointing toward camera (-z) stays unchanged.
+    kept = _orient_plane_toward_cameras(0.0, 0.0, -1.0, 0.0, colmap_dir, cm_per_unit=10.0)
+    assert kept == (0.0, 0.0, -1.0, 0.0)
+
+
+def test_job_store_preserves_points_when_mesh_has_no_faces():
+    from datetime import datetime, timezone
+    from app.schemas import (
+        DigitalTwinPreview,
+        DimensionsCm,
+        JobStatus,
+        MacroBreakdown,
+        NutritionEstimate,
+        PipelineStage,
+        ScanJob,
+        ScanMode,
+        TwinMesh,
+    )
+    from app.services.job_store import _compact_job_for_storage, _inflate_job_for_format
+
+    pts = [[0.0, 0.0, 0.0, 230, 220, 200], [1.0, 0.5, 0.2, 235, 225, 205]]
+    twin = DigitalTwinPreview(
+        volume_cm3=100.0,
+        estimated_weight_g=85.0,
+        density_g_per_cm3=0.85,
+        scale_calibrated=True,
+        scale_method="plate_box_anchor",
+        dimensions_cm=DimensionsCm(length_cm=10.0, width_cm=8.0, height_cm=3.0),
+        point_count=len(pts),
+        points=pts,
+        mesh=TwinMesh(vertices=pts, faces=[]),
+    )
+    job = ScanJob(
+        job_id="pts-only-1",
+        trace_id="trace-1",
+        mode=ScanMode.THREE_DGS,
+        status=JobStatus.COMPLETED,
+        stage=PipelineStage.DONE,
+        progress_pct=100,
+        dry_run=False,
+        created_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+        result=NutritionEstimate(
+            food_label="Cooked White Rice",
+            confidence=0.9,
+            volume_cm3=100.0,
+            density_g_per_cm3=0.85,
+            estimated_weight_g=85.0,
+            macros=MacroBreakdown(calories_kcal=110.0, protein_g=2.0, carbs_g=24.0, fat_g=0.2, fiber_g=0.3),
+            source="test",
+            digital_twin=twin,
+        ),
+    )
+
+    compacted = _compact_job_for_storage(job)
+    assert compacted.result is not None and compacted.result.digital_twin is not None
+    assert compacted.result.digital_twin.mesh_bin is None
+    assert compacted.result.digital_twin.points == pts
+
+    served_bin = _inflate_job_for_format(job, mesh_format="bin")
+    assert served_bin.result is not None and served_bin.result.digital_twin is not None
+    assert served_bin.result.digital_twin.mesh_bin is None
+    assert served_bin.result.digital_twin.points == pts
+
+
+def test_fit_robust_affine_depth_rejects_outliers_and_handles_small_inputs():
+    from app.pipeline_c.tsdf_engine import _fit_robust_affine_depth
+
+    # True relation: z = 0.25 * d + 0.30, with 20% gross outliers
+    d_in = [0.4 + 0.1 * i for i in range(16)]
+    z_in = [0.25 * d + 0.30 for d in d_in]
+    d_out = [0.5, 0.9, 1.3, 1.7]
+    z_out = [2.5, 0.05, 3.0, 0.1]
+
+    a, b = _fit_robust_affine_depth(d_in + d_out, z_in + z_out)
+    assert abs(a - 0.25) < 0.02
+    assert abs(b - 0.30) < 0.02
+
+    # Small input (< 12) falls back to scale-only (b == 0.0)
+    sa, sb = _fit_robust_affine_depth([1.0, 2.0, 3.0], [0.5, 1.0, 1.5])
+    assert abs(sa - 0.5) < 1e-4
+    assert sb == 0.0
+
+    # Constant depth falls back cleanly without division by zero
+    ca, cb = _fit_robust_affine_depth([1.0] * 15, [0.8] * 15)
+    assert abs(ca - 0.8) < 1e-4
+    assert cb == 0.0

@@ -131,7 +131,13 @@ def _extract_frames_fast_stream(
                 duration_s = float(container.duration) / 1_000_000.0
             raw_cap = max(max_frames, int(round(max_frames * 1.6)))
             stride = max(1, total_frames // raw_cap) if total_frames > raw_cap else 1
+            rotation_present = False
             for idx, frame in enumerate(container.decode(video=0)):
+                if idx == 0:
+                    side_data = getattr(frame, "side_data", ()) or ()
+                    if any("DISPLAYMATRIX" in str(sd).upper() for sd in side_data):
+                        rotation_present = True
+                        break
                 if idx % stride != 0:
                     continue
                 bgr = frame.to_ndarray(format="bgr24")
@@ -146,7 +152,11 @@ def _extract_frames_fast_stream(
                 thumb = cv2.cvtColor(cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
                 score = float(cv2.Laplacian(thumb, cv2.CV_64F).var())
                 candidates.append((score, bgr))
-            decoded_via_av = True
+            if rotation_present:
+                candidates.clear()
+                decoded_via_av = False
+            else:
+                decoded_via_av = True
     except Exception:
         candidates.clear()
 

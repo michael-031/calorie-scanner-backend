@@ -52,7 +52,7 @@ def _compact_job_for_storage(job: ScanJob) -> ScanJob:
     if job.result is None or job.result.digital_twin is None:
         return job
     twin = job.result.digital_twin
-    if twin.mesh is not None and twin.mesh.vertices and not twin.mesh_bin:
+    if twin.mesh is not None and twin.mesh.vertices and twin.mesh.faces and not twin.mesh_bin:
         mesh_bin = encode_twin_mesh_bin(twin.mesh)
         new_twin = twin.model_copy(update={"mesh_bin": mesh_bin, "mesh": None, "points": []})
         return job.model_copy(update={"result": job.result.model_copy(update={"digital_twin": new_twin})})
@@ -68,7 +68,7 @@ def _inflate_job_for_format(job: ScanJob, mesh_format: str = "json") -> ScanJob:
     if fmt == "bin":
         if twin.mesh_bin:
             return job
-        if twin.mesh is not None and twin.mesh.vertices:
+        if twin.mesh is not None and twin.mesh.vertices and twin.mesh.faces:
             mesh_bin = encode_twin_mesh_bin(twin.mesh)
             new_twin = twin.model_copy(update={"mesh_bin": mesh_bin, "mesh": None, "points": []})
             return job.model_copy(update={"result": job.result.model_copy(update={"digital_twin": new_twin})})

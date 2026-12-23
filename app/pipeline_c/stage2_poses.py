@@ -356,6 +356,19 @@ def detect_aruco_corners_in_folder(
         params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
     detector = cv2.aruco.ArucoDetector(aruco_dict, params) if hasattr(cv2.aruco, "ArucoDetector") else None
 
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)) if hasattr(cv2, "createCLAHE") else None
+    rel_params = None
+    rel_detector = None
+    if clahe is not None and hasattr(cv2, "cvtColor"):
+        rel_params = cv2.aruco.DetectorParameters()
+        if hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX") and hasattr(rel_params, "cornerRefinementMethod"):
+            rel_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        if hasattr(rel_params, "minMarkerPerimeterRate"):
+            rel_params.minMarkerPerimeterRate = 0.015
+        if hasattr(rel_params, "errorCorrectionRate"):
+            rel_params.errorCorrectionRate = 0.8
+        rel_detector = cv2.aruco.ArucoDetector(aruco_dict, rel_params) if hasattr(cv2.aruco, "ArucoDetector") else None
+
     detected: dict[str, list[tuple[float, float]]] = {}
     for img_path in sorted(images_dir.glob("*.jpg")):
         img = cv2.imread(str(img_path))
@@ -365,6 +378,13 @@ def detect_aruco_corners_in_folder(
             corners_list, ids, _ = detector.detectMarkers(img)
         else:
             corners_list, ids, _ = cv2.aruco.detectMarkers(img, aruco_dict, parameters=params)
+        if ids is None and clahe is not None and rel_params is not None:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            enhanced = clahe.apply(gray)
+            if rel_detector is not None:
+                corners_list, ids, _ = rel_detector.detectMarkers(enhanced)
+            else:
+                corners_list, ids, _ = cv2.aruco.detectMarkers(enhanced, aruco_dict, parameters=rel_params)
         if ids is None:
             continue
         for corners, mid in zip(corners_list, ids.flatten()):
@@ -613,7 +633,19 @@ def run_gpu_pycolmap_sparse(
         db.commit()
         db.close()
 
-        pycolmap.verify_matches(str(db_path), str(db_path)) if hasattr(pycolmap, "verify_matches") else None
+        pairs_path = work_dir / "pairs.txt"
+        pairs_path.write_text(
+            "\n".join(f"{img_paths[i].name} {img_paths[j].name}" for (i, j) in pair_matches.keys()) + "\n",
+            encoding="utf-8",
+        )
+        try:
+            if hasattr(pycolmap, "verify_matches"):
+                pycolmap.verify_matches(str(db_path), str(pairs_path))
+        finally:
+            try:
+                pairs_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         opts = pycolmap.IncrementalPipelineOptions()
         if hasattr(opts, "ba_global_max_num_iterations"):
             opts.ba_global_max_num_iterations = 20

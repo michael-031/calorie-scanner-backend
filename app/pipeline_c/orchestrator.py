@@ -394,8 +394,8 @@ async def run_3dgs_pipeline_job(
                 extracted = sorted(frames_dir.glob("frame_*.jpg"))
                 if not extracted:
                     return None
-                # Use the first extracted sharp frame (upright starting angle of the 360 orbit)
-                ref_frame = extracted[0]
+                # Use the middle extracted sharp frame (full plate centered, avoids cropped aiming frame 0)
+                ref_frame = extracted[len(extracted) // 2]
                 try:
                     with trace_stage("gemini_video_food_id", job_id=job_id, trace_id=tid, spans_out=spans):
                         pred = await analyze_food_with_gemini(
@@ -489,13 +489,22 @@ async def run_3dgs_pipeline_job(
                             poses = parse_images_txt(txt_dir / "images.txt")
                             pts_xyz, _ = load_sparse_points_txt(txt_dir / "points3D.txt")
                             extracted = sorted(frames_dir.glob("frame_*.jpg"))
-                            ref_name = (
-                                extracted[0].name
+                            ideal_ref_name = (
+                                extracted[len(extracted) // 2].name
                                 if extracted
-                                else (sorted(poses.keys())[0] if poses else "")
+                                else (sorted(poses.keys())[len(poses) // 2] if poses else "")
                             )
-                            if ref_name and ref_name not in poses and poses:
-                                ref_name = sorted(poses.keys())[0]
+                            pose_names_sorted = sorted(poses.keys())
+                            if ideal_ref_name in poses:
+                                ref_name = ideal_ref_name
+                            elif ideal_ref_name and pose_names_sorted:
+                                all_names = [p.name for p in extracted]
+                                target_idx = all_names.index(ideal_ref_name) if ideal_ref_name in all_names else len(all_names) // 2
+                                def _pose_dist(pn: str) -> int:
+                                    return abs(all_names.index(pn) - target_idx) if pn in all_names else 9999
+                                ref_name = min(pose_names_sorted, key=_pose_dist)
+                            else:
+                                ref_name = pose_names_sorted[0] if pose_names_sorted else ""
                             refined = (
                                 estimate_scale_from_2d_plate_box(
                                     cameras,
@@ -746,6 +755,8 @@ async def run_3dgs_pipeline_job(
                         "Set DRY_RUN_MODE=false on Colab Pro / GPU host for live reconstruction."
                     )
                 else:
+                    extracted_s4 = sorted(frames_dir.glob("frame_*.jpg"))
+                    ref_s4_name = extracted_s4[len(extracted_s4) // 2].name if extracted_s4 else None
                     if use_inprocess:
                         from app.pipeline_c.stage4_volume import estimate_volume_cm3
 
@@ -758,6 +769,8 @@ async def run_3dgs_pipeline_job(
                                 images_dir=frames_dir,
                                 colmap_dir=colmap_dir,
                                 food_box_2d=gemini_pred.food_box_2d if gemini_pred is not None else None,
+                                plate_box_2d=gemini_pred.plate_box_2d if gemini_pred is not None else None,
+                                ref_image_name=ref_s4_name,
                                 container_type=eff_container,
                             )
                     else:
@@ -775,6 +788,15 @@ async def run_3dgs_pipeline_job(
                             "--container-type",
                             eff_container,
                         ]
+                        if ref_s4_name:
+                            stage4_args.extend(["--ref-image-name", ref_s4_name])
+                        if gemini_pred is not None and gemini_pred.plate_box_2d:
+                            plate_box_path = run_dir / "plate_box.json"
+                            plate_box_path.write_text(
+                                json.dumps({"plate_box_2d": gemini_pred.plate_box_2d}),
+                                encoding="utf-8",
+                            )
+                            stage4_args.extend(["--plate-box-json", str(plate_box_path)])
                         if gemini_pred is not None and gemini_pred.food_box_2d:
                             food_box_path = run_dir / "food_box.json"
                             food_box_path.write_text(

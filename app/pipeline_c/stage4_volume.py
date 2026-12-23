@@ -1016,6 +1016,138 @@ def trim_plate_apron_points(
     return trimmed_pts, trimmed_cols
 
 
+def _orient_plane_toward_cameras(
+    a: float,
+    b: float,
+    c: float,
+    d_val: float,
+    colmap_dir: Optional[Path],
+    cm_per_unit: float,
+) -> Optional[tuple[float, float, float, float]]:
+    """Orient plane normal so cameras sit on the positive side (never flips upside down on dark tables)."""
+    if colmap_dir is None or cm_per_unit <= 1e-6:
+        return None
+    images_txt = colmap_dir / "sparse_txt" / "images.txt"
+    if not images_txt.exists():
+        return None
+    try:
+        from app.pipeline_c.colmap_io import parse_images_txt
+
+        poses = parse_images_txt(images_txt)
+        if not poses:
+            return None
+        signed_cams: list[float] = []
+        for pose in poses.values():
+            R = pose.rotation_matrix()
+            tx, ty, tz = pose.t
+            # Camera center C = -R^T * t (in cm)
+            cx = -(R[0][0] * tx + R[1][0] * ty + R[2][0] * tz) * cm_per_unit
+            cy = -(R[0][1] * tx + R[1][1] * ty + R[2][1] * tz) * cm_per_unit
+            cz = -(R[0][2] * tx + R[1][2] * ty + R[2][2] * tz) * cm_per_unit
+            signed_cams.append(a * cx + b * cy + c * cz + d_val)
+        signed_cams.sort()
+        med = signed_cams[len(signed_cams) // 2]
+        if med < 0.0:
+            return (-a, -b, -c, -d_val)
+        return (a, b, c, d_val)
+    except Exception:
+        return None
+
+
+def _fit_local_plate_ring_plane(
+    clean_pts,
+    *,
+    colmap_dir: Optional[Path],
+    cm_per_unit: float,
+    food_box_2d: Optional[list[float]],
+    plate_box_2d: Optional[list[float]] = None,
+    ref_image_name: Optional[str] = None,
+) -> Optional[tuple[float, float, float, float]]:
+    """Fit a camera-oriented RANSAC plane to the plate ring surrounding `food_box_2d`."""
+    if colmap_dir is None or not food_box_2d or len(food_box_2d) != 4 or cm_per_unit <= 1e-6:
+        return None
+    txt_dir = colmap_dir / "sparse_txt"
+    if not (txt_dir / "cameras.txt").exists() or not (txt_dir / "images.txt").exists():
+        return None
+    try:
+        import numpy as np
+        import open3d as o3d
+        from app.pipeline_c.colmap_io import parse_cameras_txt, parse_images_txt
+
+        cameras = parse_cameras_txt(txt_dir / "cameras.txt")
+        poses = parse_images_txt(txt_dir / "images.txt")
+        if not poses:
+            return None
+        pose_names = sorted(poses.keys())
+        if ref_image_name and ref_image_name in poses:
+            ref_name = ref_image_name
+        elif ref_image_name:
+            all_names = sorted(set(pose_names) | {ref_image_name})
+            t_idx = all_names.index(ref_image_name)
+            ref_name = min(pose_names, key=lambda pn: abs(all_names.index(pn) - t_idx))
+        else:
+            ref_name = pose_names[len(pose_names) // 2]
+
+        pose = poses[ref_name]
+        cam = cameras.get(pose.camera_id)
+        if cam is None:
+            return None
+
+        pts_col = np.asarray(clean_pts, dtype=np.float64) / cm_per_unit
+        R = np.asarray(pose.rotation_matrix(), dtype=np.float64)
+        t = np.asarray(pose.t, dtype=np.float64)
+        cam_pts = pts_col @ R.T + t
+        zc = cam_pts[:, 2]
+        front = zc > 0.05
+        if not np.any(front):
+            return None
+        inv_z = np.zeros_like(zc)
+        inv_z[front] = 1.0 / zc[front]
+        u_norm = (cam.fx * (cam_pts[:, 0] * inv_z) + cam.cx) / float(cam.width)
+        v_norm = (cam.fy * (cam_pts[:, 1] * inv_z) + cam.cy) / float(cam.height)
+
+        fymin, fxmin, fymax, fxmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in food_box_2d]
+        if plate_box_2d and len(plate_box_2d) == 4:
+            pymin, pxmin, pymax, pxmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in plate_box_2d]
+            pcu = 0.5 * (pxmin + pxmax)
+            pcv = 0.5 * (pymin + pymax)
+            prx = max(0.5 * (pxmax - pxmin), 0.05)
+            pry = max(0.5 * (pymax - pymin), 0.05)
+            in_plate = front & ((((u_norm - pcu) / prx) ** 2 + ((v_norm - pcv) / pry) ** 2) <= 1.0)
+        else:
+            fw = max(fxmax - fxmin, 0.05)
+            fh = max(fymax - fymin, 0.05)
+            pxmin, pxmax = max(0.0, fxmin - 0.45 * fw), min(1.0, fxmax + 0.45 * fw)
+            pymin, pymax = max(0.0, fymin - 0.45 * fh), min(1.0, fymax + 0.45 * fh)
+            in_plate = front & (u_norm >= pxmin) & (u_norm <= pxmax) & (v_norm >= pymin) & (v_norm <= pymax)
+        if int(in_plate.sum()) < 80:
+            return None
+        z_med = float(np.median(zc[in_plate]))
+        in_plate &= np.abs(zc - z_med) <= (12.0 / cm_per_unit)
+        in_food = (u_norm >= fxmin) & (u_norm <= fxmax) & (v_norm >= fymin) & (v_norm <= fymax)
+        ring_mask = in_plate & (~in_food)
+        if int(ring_mask.sum()) < 80:
+            return None
+
+        ring_pcd = o3d.geometry.PointCloud()
+        ring_pcd.points = o3d.utility.Vector3dVector(np.asarray(clean_pts[ring_mask], dtype=np.float64))
+        plane_model, inliers = ring_pcd.segment_plane(
+            distance_threshold=0.25, ransac_n=3, num_iterations=1500
+        )
+        if len(inliers) < 30:
+            return None
+        a, b, c, d_val = [float(v) for v in plane_model]
+        oriented = _orient_plane_toward_cameras(a, b, c, d_val, colmap_dir, cm_per_unit)
+        result = oriented if oriented is not None else (a, b, c, d_val)
+        # Reject implausibly tilted planes (>65 deg off the reference camera optical axis)
+        cos_tilt = abs(float(result[0] * R[2, 0] + result[1] * R[2, 1] + result[2] * R[2, 2]))
+        if cos_tilt < 0.4226:
+            return None
+        return result
+    except Exception:
+        return None
+
+
 def estimate_volume_cm3(
     ply_path: Path,
     scale_json: Path,
@@ -1025,6 +1157,8 @@ def estimate_volume_cm3(
     images_dir: Optional[Path] = None,
     colmap_dir: Optional[Path] = None,
     food_box_2d: Optional[list[float]] = None,
+    plate_box_2d: Optional[list[float]] = None,
+    ref_image_name: Optional[str] = None,
     container_type: str = "plate",
 ) -> dict:
     """Segment food from table/plate via RANSAC + 2D->3D Food Masking + multi-cluster DBSCAN."""
@@ -1071,17 +1205,33 @@ def estimate_volume_cm3(
         central_idx = np.nonzero(dists <= max(r95, 30.0))[0].tolist()
         plane_fit_pcd = pcd.select_by_index(central_idx) if len(central_idx) >= 20 else pcd
 
-        plane_model, _ = plane_fit_pcd.segment_plane(
-            distance_threshold=0.25, ransac_n=3, num_iterations=1500
+        local_plane = _fit_local_plate_ring_plane(
+            clean_pts,
+            colmap_dir=colmap_dir,
+            cm_per_unit=cm_per_unit,
+            food_box_2d=food_box_2d,
+            plate_box_2d=plate_box_2d,
+            ref_image_name=ref_image_name,
         )
-
-        a, b, c, d_val = [float(v) for v in plane_model]
-        signed_all = clean_pts[:, 0] * a + clean_pts[:, 1] * b + clean_pts[:, 2] * c + d_val
-        non_plane_mask = np.abs(signed_all) > 0.25
-        if int(np.sum(non_plane_mask)) >= 10:
-            if float(np.mean(signed_all[non_plane_mask])) < 0:
-                a, b, c, d_val = -a, -b, -c, -d_val
-                signed_all = -signed_all
+        if local_plane is not None:
+            a, b, c, d_val = local_plane
+            signed_all = clean_pts[:, 0] * a + clean_pts[:, 1] * b + clean_pts[:, 2] * c + d_val
+        else:
+            plane_model, _ = plane_fit_pcd.segment_plane(
+                distance_threshold=0.25, ransac_n=3, num_iterations=1500
+            )
+            a, b, c, d_val = [float(v) for v in plane_model]
+            cam_oriented = _orient_plane_toward_cameras(a, b, c, d_val, colmap_dir, cm_per_unit)
+            if cam_oriented is not None:
+                a, b, c, d_val = cam_oriented
+                signed_all = clean_pts[:, 0] * a + clean_pts[:, 1] * b + clean_pts[:, 2] * c + d_val
+            else:
+                signed_all = clean_pts[:, 0] * a + clean_pts[:, 1] * b + clean_pts[:, 2] * c + d_val
+                non_plane_mask = np.abs(signed_all) > 0.25
+                if int(np.sum(non_plane_mask)) >= 10:
+                    if float(np.mean(signed_all[non_plane_mask])) < 0:
+                        a, b, c, d_val = -a, -b, -c, -d_val
+                        signed_all = -signed_all
 
         # Lower threshold (0.18 cm) preserves thin flat foods (steak, eggs, pancakes)
         above_mask = signed_all > 0.18
@@ -1104,6 +1254,7 @@ def estimate_volume_cm3(
             images_dir=images_dir,
             colmap_dir=colmap_dir,
             food_box_2d=food_box_2d,
+            ref_image_name=ref_image_name,
         )
 
         food_pcd = o3d.geometry.PointCloud()
@@ -1171,6 +1322,7 @@ def estimate_volume_cm3(
             images_dir=images_dir,
             colmap_dir=colmap_dir,
             food_box_2d=food_box_2d,
+            ref_image_name=ref_image_name,
         )
         clusters = cluster_points_dbscan_multi(carved_pts, eps_cm=1.2, min_points=8, max_plate_radius_cm=18.0)
         cluster_count = len(clusters)
@@ -1215,6 +1367,8 @@ def main() -> None:
     parser.add_argument("--images-dir", type=Path, default=None)
     parser.add_argument("--colmap-dir", type=Path, default=None)
     parser.add_argument("--food-box-json", type=Path, default=None)
+    parser.add_argument("--plate-box-json", type=Path, default=None)
+    parser.add_argument("--ref-image-name", type=str, default=None)
     parser.add_argument("--container-type", type=str, default="plate")
     args = parser.parse_args()
 
@@ -1224,6 +1378,12 @@ def main() -> None:
         if isinstance(box_data.get("food_box_2d"), list) and len(box_data["food_box_2d"]) == 4:
             food_box_2d = [float(v) for v in box_data["food_box_2d"]]
 
+    plate_box_2d: Optional[list[float]] = None
+    if args.plate_box_json and args.plate_box_json.exists():
+        pbox_data = json.loads(args.plate_box_json.read_text(encoding="utf-8"))
+        if isinstance(pbox_data.get("plate_box_2d"), list) and len(pbox_data["plate_box_2d"]) == 4:
+            plate_box_2d = [float(v) for v in pbox_data["plate_box_2d"]]
+
     res = estimate_volume_cm3(
         args.ply,
         args.scale_json,
@@ -1232,6 +1392,8 @@ def main() -> None:
         images_dir=args.images_dir,
         colmap_dir=args.colmap_dir,
         food_box_2d=food_box_2d,
+        plate_box_2d=plate_box_2d,
+        ref_image_name=args.ref_image_name,
         container_type=args.container_type,
     )
     print(

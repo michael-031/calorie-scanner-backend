@@ -90,6 +90,35 @@ def _filter_depth_edges(depth_m, rel_grad_thresh: float = 0.04):
     return d
 
 
+def _fit_robust_affine_depth(d_pred_list: list[float], z_true_list: list[float]) -> tuple[float, float]:
+    """Robust 4-step trimmed least-squares fit `z_true = a * d_pred + b` with scale-only fallback."""
+    import numpy as np  # type: ignore
+
+    x = np.asarray(d_pred_list, dtype=np.float64)
+    y = np.asarray(z_true_list, dtype=np.float64)
+    if len(x) == 0:
+        return 1.0, 0.0
+    ratios = [float(yi / xi) for xi, yi in zip(x.tolist(), y.tolist()) if xi > 1e-4 and yi > 0.0]
+    fallback_a = max(0.05, min(25.0, trimmed_median(ratios, trim_fraction=0.25))) if ratios else 1.0
+    if len(x) < 12 or float(np.std(x)) < 1e-4:
+        return fallback_a, 0.0
+
+    mask = np.ones(len(x), dtype=bool)
+    a, b = fallback_a, 0.0
+    for _ in range(4):
+        xm, ym = x[mask], y[mask]
+        if len(xm) < 8 or float(np.std(xm)) < 1e-4:
+            break
+        A = np.stack([xm, np.ones_like(xm)], axis=1)
+        sol, _, _, _ = np.linalg.lstsq(A, ym, rcond=None)
+        if float(sol[0]) > 0.05:
+            a, b = float(sol[0]), float(sol[1])
+        res = np.abs(y - (a * x + b))
+        thr = float(np.percentile(res, 75))
+        mask = res <= max(thr, 0.005)
+    return max(0.05, min(25.0, a)), float(b)
+
+
 def run_tsdf_reconstruction(
     images_dir: Path,
     colmap_dir: Path,
@@ -137,9 +166,10 @@ def run_tsdf_reconstruction(
             roi_margin=0.05,
         )
 
-    # First pass: compute scene-wide and per-frame depth-to-COLMAP alignment scales
-    all_ratios: list[float] = []
-    frame_ratios_map: dict[str, list[float]] = {}
+    # First pass: compute scene-wide and per-frame affine depth-to-COLMAP alignment (z = a * d + b)
+    all_d: list[float] = []
+    all_z: list[float] = []
+    frame_pairs_map: dict[str, tuple[list[float], list[float]]] = {}
     aligned_fg_depths_m: list[float] = []
     for name in selected_names:
         if name not in depth_maps_m:
@@ -150,22 +180,25 @@ def run_tsdf_reconstruction(
             continue
         depth_np, w, h = depth_maps_m[name]
         obs_list = fg_obs.get(name, [])
-        ratios: list[float] = []
+        xs: list[float] = []
+        ys: list[float] = []
         for u, v, zc in obs_list:
             px = max(0, min(w - 1, int(round(u * (w / float(cam.width))))))
             py = max(0, min(h - 1, int(round(v * (h / float(cam.height))))))
             d_pred = float(depth_np[py, px])
             if np.isfinite(d_pred) and d_pred > 0.05 and zc > 0.01:
-                r = (zc * m_per_unit) / d_pred
-                ratios.append(r)
-                all_ratios.append(r)
-                aligned_fg_depths_m.append(zc * m_per_unit)
-        frame_ratios_map[name] = ratios
+                z_m = zc * m_per_unit
+                xs.append(d_pred)
+                ys.append(z_m)
+                all_d.append(d_pred)
+                all_z.append(z_m)
+                aligned_fg_depths_m.append(z_m)
+        frame_pairs_map[name] = (xs, ys)
 
-    global_depth_scale = (
-        max(0.05, min(25.0, trimmed_median(all_ratios, trim_fraction=0.25)))
-        if len(all_ratios) >= 6
-        else 1.0
+    global_depth_scale, global_depth_shift_m = (
+        _fit_robust_affine_depth(all_d, all_z)
+        if len(all_d) >= 6
+        else (1.0, 0.0)
     )
 
     if aligned_fg_depths_m:
@@ -178,14 +211,37 @@ def run_tsdf_reconstruction(
         ]
         z_med_m = max(0.15, float(np.median(sample_meds))) if sample_meds else 0.45
 
-    eff_voxel_m = max(0.002, min(0.015, z_med_m * 0.012))
-    eff_sdf_trunc_m = max(eff_voxel_m * 6.0, z_med_m * 0.09)
-    eff_depth_trunc_m = max(2.5, z_med_m * 4.5)
+    # Open3D 0.20 ScalableTSDFVolume returns 0 points on depth-aligned indoor scenes;
+    # use UniformTSDFVolume centered on foreground sparse points (or middle pose ray).
+    pts_xyz_sparse: list[list[float]] = []
+    if points3d_path.exists():
+        pts_xyz_sparse, _ = load_sparse_points_txt(points3d_path)
+    if pts_xyz_sparse:
+        pts_m_sparse = np.asarray(pts_xyz_sparse, dtype=np.float64) * m_per_unit
+        center_m = np.median(pts_m_sparse, axis=0)
+        dists = np.linalg.norm(pts_m_sparse - center_m, axis=1)
+        box_len = float(np.clip(np.percentile(dists, 85) * 2.6, 0.5, 1.8))
+    else:
+        mid_name = selected_names[len(selected_names) // 2]
+        mid_pose = poses[mid_name]
+        R_mid = np.asarray(mid_pose.rotation_matrix(), dtype=np.float64)
+        t_mid = np.asarray(mid_pose.t, dtype=np.float64) * m_per_unit
+        cam_pt = np.array([0.0, 0.0, z_med_m], dtype=np.float64)
+        center_m = (cam_pt - t_mid) @ R_mid
+        box_len = float(np.clip(z_med_m * 1.4, 0.5, 1.8))
 
-    volume = o3d.pipelines.integration.ScalableTSDFVolume(
-        voxel_length=eff_voxel_m,
+    resolution = 256
+    eff_voxel_m = box_len / float(resolution)
+    eff_sdf_trunc_m = max(eff_voxel_m * 5.0, 0.025)
+    eff_depth_trunc_m = max(2.5, z_med_m * 4.5)
+    origin_m = (center_m - (box_len / 2.0)).tolist()
+
+    volume = o3d.pipelines.integration.UniformTSDFVolume(
+        length=box_len,
+        resolution=resolution,
         sdf_trunc=eff_sdf_trunc_m,
         color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8,
+        origin=origin_m,
     )
 
     prepared_frames: list[tuple[str, object, object, object, object]] = []
@@ -197,15 +253,24 @@ def run_tsdf_reconstruction(
         if cam is None:
             continue
         depth_np, w, h = depth_maps_m[name]
-        depth_clean = np.where(np.isfinite(depth_np), depth_np, 0.0)
-        ratios = frame_ratios_map.get(name, [])
-        if len(ratios) >= 6:
-            lo_s = 0.75 * global_depth_scale
-            hi_s = 1.35 * global_depth_scale
-            scale_adj = max(lo_s, min(hi_s, trimmed_median(ratios, trim_fraction=0.25)))
+        xs, ys = frame_pairs_map.get(name, ([], []))
+        if len(xs) >= 15:
+            raw_fa, raw_fb = _fit_robust_affine_depth(xs, ys)
+            lo_s = 0.5 * global_depth_scale
+            hi_s = 1.8 * global_depth_scale
+            fa = max(lo_s, min(hi_s, raw_fa))
+            if fa != raw_fa:
+                fb = float(np.median(np.asarray(ys, dtype=np.float64) - fa * np.asarray(xs, dtype=np.float64)))
+            else:
+                fb = raw_fb
         else:
-            scale_adj = global_depth_scale
-        depth_clean = _filter_depth_edges(depth_clean * scale_adj, rel_grad_thresh=0.04)
+            fa, fb = global_depth_scale, global_depth_shift_m
+        depth_aligned = np.where(
+            np.isfinite(depth_np) & (depth_np > 0.05),
+            np.maximum(0.05, fa * depth_np + fb),
+            0.0,
+        ).astype(np.float32)
+        depth_clean = _filter_depth_edges(depth_aligned, rel_grad_thresh=0.04)
 
         rgb_np = np.ascontiguousarray(
             np.asarray(Image.open(images_dir / name).convert("RGB").resize((w, h)), dtype=np.uint8)
@@ -289,6 +354,7 @@ def run_tsdf_reconstruction(
         "views_fused": len(prepared_frames),
         "z_med_m": round(z_med_m, 4),
         "global_depth_scale": round(global_depth_scale, 4),
+        "global_depth_shift_m": round(global_depth_shift_m, 4),
         "eff_voxel_m": round(eff_voxel_m, 5),
         "eff_sdf_trunc_m": round(eff_sdf_trunc_m, 5),
         "tsdf_points": tsdf_points,

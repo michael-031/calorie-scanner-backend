@@ -310,6 +310,7 @@ def _carve_vectorized_numpy(
     colors_rgb: list[tuple[int, int, int]],
     active_views: list[tuple[CameraIntrinsics, list[list[float]], tuple[float, float, float], object, int, int]],
     min_vote_ratio: float,
+    min_keep_points: int = 40,
 ) -> Optional[tuple[list[Point3D], list[tuple[int, int, int]]]]:
     try:
         import numpy as np  # type: ignore
@@ -341,8 +342,8 @@ def _carve_vectorized_numpy(
         inside[in_bounds] += mask[py[in_bounds], px[in_bounds]].astype(np.int32)
 
     keep = (visible >= 2) & ((inside.astype(np.float64) / np.maximum(visible, 1)) >= min_vote_ratio)
-    if int(keep.sum()) < 40:
-        return points_colmap, colors_rgb
+    if int(keep.sum()) < min_keep_points:
+        return [], []
     idx = np.nonzero(keep)[0].tolist()
     return [points_colmap[i] for i in idx], [colors_rgb[i] for i in idx]
 
@@ -355,6 +356,8 @@ def carve_3d_points_with_2d_masks(
     masks_by_image: dict[str, list[list[bool]]],
     *,
     min_vote_ratio: float = 0.55,
+    min_keep_points: int = 40,
+    fallback_to_input: bool = True,
 ) -> tuple[list[Point3D], list[tuple[int, int, int]]]:
     """Keep 3D points (in COLMAP space) that project inside 2D food masks across views."""
     if not points_colmap or not masks_by_image:
@@ -375,9 +378,13 @@ def carve_3d_points_with_2d_masks(
     if len(active_views) < 2:
         return points_colmap, colors_rgb
 
-    vec = _carve_vectorized_numpy(points_colmap, colors_rgb, active_views, min_vote_ratio)
+    vec = _carve_vectorized_numpy(
+        points_colmap, colors_rgb, active_views, min_vote_ratio, min_keep_points=min_keep_points
+    )
     if vec is not None:
-        return vec
+        if vec[0]:
+            return vec
+        return (points_colmap, colors_rgb) if fallback_to_input else ([], [])
 
     # Pure-Python fallback
     kept_pts: list[Point3D] = []
@@ -406,9 +413,24 @@ def carve_3d_points_with_2d_masks(
             kept_pts.append(pt)
             kept_cols.append(col)
 
-    if len(kept_pts) < 40:
-        return points_colmap, colors_rgb
+    if len(kept_pts) < min_keep_points:
+        return (points_colmap, colors_rgb) if fallback_to_input else ([], [])
     return kept_pts, kept_cols
+
+
+def _make_padded_box_mask(h: int, w: int, box_norm_1000: list[float], pad_frac: float = 0.04):
+    import numpy as np  # type: ignore
+
+    ymin, xmin, ymax, xmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in box_norm_1000]
+    bw = max(xmax - xmin, 0.02)
+    bh = max(ymax - ymin, 0.02)
+    x1 = max(0, int(round((xmin - pad_frac * bw) * w)))
+    y1 = max(0, int(round((ymin - pad_frac * bh) * h)))
+    x2 = min(w, int(round((xmax + pad_frac * bw) * w)))
+    y2 = min(h, int(round((ymax + pad_frac * bh) * h)))
+    m = np.zeros((h, w), dtype=bool)
+    m[y1:y2, x1:x2] = True
+    return m
 
 
 def run_multiview_food_carving(
@@ -419,6 +441,7 @@ def run_multiview_food_carving(
     images_dir: Optional[Path],
     colmap_dir: Optional[Path],
     food_box_2d: Optional[list[float]] = None,
+    ref_image_name: Optional[str] = None,
     max_keyframes: int = 5,
 ) -> tuple[list[Point3D], list[tuple[int, int, int]]]:
     """Segment food on 3-5 orbit frames using all-frame 3D-reprojected boxes + GrabCut."""
@@ -443,8 +466,16 @@ def run_multiview_food_carving(
         return points_cm, colors_rgb
 
     pose_names = sorted(poses.keys())
-    # Match orchestrator.py's Gemini Vision frame (`extracted[0]`) so `food_box_2d` aligns accurately
-    ref_name = pose_names[0]
+    # Align `ref_name` with orchestrator's Gemini Vision frame (middle frame by default)
+    if ref_image_name and ref_image_name in poses:
+        ref_name = ref_image_name
+    elif ref_image_name:
+        all_names = sorted(set(pose_names) | {ref_image_name})
+        t_idx = all_names.index(ref_image_name)
+        ref_name = min(pose_names, key=lambda pn: abs(all_names.index(pn) - t_idx))
+    else:
+        ref_name = pose_names[len(pose_names) // 2]
+
     step = max(1, len(pose_names) // max_keyframes)
     selected_names = pose_names[::step][:max_keyframes]
     if ref_name not in selected_names:
@@ -456,6 +487,7 @@ def run_multiview_food_carving(
     ref_cam = cameras.get(ref_pose.camera_id) if ref_pose else None
 
     masks_by_image: dict[str, object] = {}
+    box_masks_by_image: dict[str, object] = {}
     for name in selected_names:
         img_path = images_dir / name
         if not img_path.exists():
@@ -479,17 +511,66 @@ def run_multiview_food_carving(
         else:
             box = None
         masks_by_image[name] = segment_food_mask_grabcut(bgr, box_norm_1000=box)
+        if box and len(box) == 4:
+            box_masks_by_image[name] = _make_padded_box_mask(bgr.shape[0], bgr.shape[1], box, pad_frac=0.04)
 
     if len(masks_by_image) < 2:
         return points_cm, colors_rgb
 
+    collapse_guard = 120 if (food_box_2d and len(pts_colmap) >= 300) else 40
     carved_colmap, carved_cols = carve_3d_points_with_2d_masks(
         pts_colmap,
         colors_rgb,
         cameras,
         poses,
         masks_by_image,  # type: ignore[arg-type]
+        min_keep_points=collapse_guard,
+        fallback_to_input=False,
     )
+    if not carved_colmap and collapse_guard > 40 and len(box_masks_by_image) >= 2:
+        carved_colmap, carved_cols = carve_3d_points_with_2d_masks(
+            pts_colmap,
+            colors_rgb,
+            cameras,
+            poses,
+            box_masks_by_image,  # type: ignore[arg-type]
+            min_keep_points=40,
+            fallback_to_input=True,
+        )
+    if not carved_colmap:
+        return points_cm, colors_rgb
+
+    # Gate carved cloud by +6% padded reference-frame `food_box_2d` so other views' reprojected boxes never leak onto plate rim
+    if food_box_2d and len(food_box_2d) == 4 and ref_pose is not None and ref_cam is not None:
+        try:
+            import numpy as np  # type: ignore
+
+            ymin, xmin, ymax, xmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in food_box_2d]
+            bw = max(xmax - xmin, 0.02)
+            bh = max(ymax - ymin, 0.02)
+            u0 = max(0.0, xmin - 0.06 * bw)
+            u1 = min(1.0, xmax + 0.06 * bw)
+            v0 = max(0.0, ymin - 0.06 * bh)
+            v1 = min(1.0, ymax + 0.06 * bh)
+
+            pts_arr = np.asarray(carved_colmap, dtype=np.float64)
+            Rr = np.asarray(ref_pose.rotation_matrix(), dtype=np.float64)
+            tr = np.asarray(ref_pose.t, dtype=np.float64)
+            cp = pts_arr @ Rr.T + tr
+            zc = cp[:, 2]
+            front = zc > 0.05
+            inv_z = np.zeros_like(zc)
+            inv_z[front] = 1.0 / zc[front]
+            un = (ref_cam.fx * (cp[:, 0] * inv_z) + ref_cam.cx) / float(ref_cam.width)
+            vn = (ref_cam.fy * (cp[:, 1] * inv_z) + ref_cam.cy) / float(ref_cam.height)
+            keep_ref = (~front) | ((un >= u0) & (un <= u1) & (vn >= v0) & (vn <= v1))
+            if int(keep_ref.sum()) >= 40:
+                idx = np.nonzero(keep_ref)[0].tolist()
+                carved_colmap = [carved_colmap[i] for i in idx]
+                carved_cols = [carved_cols[i] for i in idx]
+        except Exception:
+            pass
+
     carved_cm: list[Point3D] = [
         (x * cm_per_unit, y * cm_per_unit, z * cm_per_unit) for x, y, z in carved_colmap
     ]
