@@ -1268,25 +1268,34 @@ def extract_food_splats_in_plate_frame(
         fu = food_arr @ U_vec
         fv = food_arr @ V_vec
         fh = np.maximum(0.0, food_arr @ N_vec + d)
+        food_h_max = float(fh.max())
         cu = 0.5 * float(fu.max() + fu.min())
         cv = 0.5 * float(fv.max() + fv.min())
-        ch = 0.5 * round(float(fh.max()), 1)
+        ch = 0.5 * round(food_h_max, 1)
 
         # Crop to food-only Gaussians near the segmented TSDF food points & above plate floor
         finite = np.all(np.isfinite(xyz_cm), axis=1) & np.all(np.isfinite(scales_cm), axis=1) & np.all(np.isfinite(quats_raw), axis=1)
         h_all = xyz_cm @ N_vec + d
-        cand_mask = finite & (opa_f >= 0.05) & (h_all >= -0.15)
+        cand_mask = finite & (opa_f >= 0.10) & (h_all >= -0.05) & (h_all <= food_h_max + 0.5)
         if not np.any(cand_mask):
             return None
         cand_idx = np.nonzero(cand_mask)[0]
         tree = cKDTree(food_arr)
         dists, _ = tree.query(xyz_cm[cand_idx], k=1)
-        keep_idx = cand_idx[dists <= 1.2]
+        keep_idx = cand_idx[dists <= 0.8]
         if len(keep_idx) < 16:
             return None
 
+        k_scales = scales_cm[keep_idx]
+        k_max = k_scales.max(axis=1)
+        k_min = np.maximum(k_scales.min(axis=1), 1e-4)
+        clean_shape = (k_max <= 1.2) & ((k_max / k_min) <= 5.0)
+        if int(np.sum(clean_shape)) >= 16:
+            keep_idx = keep_idx[clean_shape]
+
         sel_xyz = xyz_cm[keep_idx]
-        sel_scales = np.clip(scales_cm[keep_idx], 0.03, 2.5).astype(np.float32)
+        sel_scales = np.clip(scales_cm[keep_idx], 0.03, 0.55).astype(np.float32)
+        sel_scales = np.minimum(sel_scales, sel_scales.min(axis=1, keepdims=True) * 4.0)
         sel_quats = quats_raw[keep_idx]
         sel_rgb = np.clip(np.rint(rgb_raw[keep_idx]), 0, 255).astype(np.uint8)
         sel_opa = opa_f[keep_idx]

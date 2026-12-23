@@ -618,3 +618,60 @@ def test_extract_food_splats_in_plate_frame_preserves_covariance(tmp_path: Path)
         cov_expected = M @ (R_w[i] @ S2 @ R_w[i].T) @ M.T
         cov_actual = R_t[i] @ S2 @ R_t[i].T
         assert float(np.max(np.abs(cov_expected - cov_actual))) < 1e-4
+
+
+def test_extract_food_splats_filters_needle_spikes_and_sky_floaters(tmp_path: Path):
+    import numpy as np
+    from app.pipeline_c.stage4_volume import extract_food_splats_in_plate_frame
+
+    plane = (0.0, 1.0, 0.0, 0.0)
+    rng = np.random.default_rng(42)
+    n_clean = 24
+    clean_xyz = np.column_stack([
+        rng.uniform(-2.0, 2.0, size=n_clean),
+        rng.uniform(0.3, 1.8, size=n_clean),
+        rng.uniform(-2.0, 2.0, size=n_clean),
+    ]).astype(np.float32)
+    food_pts = [tuple(p.tolist()) for p in clean_xyz]
+
+    # Add 4 needle shards near food + 4 sky floaters well above food_h_max
+    needle_xyz = np.array([
+        [0.0, 1.0, 0.0],
+        [0.2, 0.9, 0.1],
+        [-0.3, 1.1, 0.2],
+        [0.1, 0.8, -0.2],
+    ], dtype=np.float32)
+    sky_xyz = np.array([
+        [0.0, 3.8, 0.0],
+        [0.3, 4.2, 0.1],
+        [-0.2, 3.5, -0.1],
+        [0.1, 5.0, 0.2],
+    ], dtype=np.float32)
+
+    all_xyz = np.vstack([clean_xyz, needle_xyz, sky_xyz])
+    all_scales = np.vstack([
+        np.tile(np.array([[0.25, 0.15, 0.20]], dtype=np.float32), (n_clean, 1)),
+        np.tile(np.array([[2.0, 0.03, 0.03]], dtype=np.float32), (len(needle_xyz), 1)),
+        np.tile(np.array([[0.25, 0.15, 0.20]], dtype=np.float32), (len(sky_xyz), 1)),
+    ])
+    all_quats = np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (len(all_xyz), 1))
+    all_rgb = np.full((len(all_xyz), 3), 235, dtype=np.uint8)
+    all_opa = np.full((len(all_xyz),), 220, dtype=np.uint8)
+
+    npz_path = tmp_path / "noisy_cloud.npz"
+    np.savez_compressed(
+        str(npz_path),
+        xyz=all_xyz,
+        rgb=all_rgb,
+        scales=all_scales,
+        quats=all_quats,
+        opacities=all_opa,
+    )
+
+    out = extract_food_splats_in_plate_frame(npz_path, cm_per_unit=1.0, plane=plane, food_pts=food_pts)
+    assert out is not None
+    assert out["count"] == n_clean
+    assert float(out["scales"].max()) <= 0.55
+    ratios = out["scales"].max(axis=1) / np.maximum(out["scales"].min(axis=1), 1e-4)
+    assert float(ratios.max()) <= 4.0 + 1e-4
+

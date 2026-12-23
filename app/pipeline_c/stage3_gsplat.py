@@ -398,10 +398,10 @@ def run_gsplat_reconstruction(
     images_dir: Path,
     colmap_dir: Path,
     out_ply: Path,
-    iterations: int = 1200,
+    iterations: int = 1500,
     max_gaussians: int = 200_000,
-    opacity_export_threshold: float = 0.05,
-    max_train_res: int = 512,
+    opacity_export_threshold: float = 0.12,
+    max_train_res: int = 640,
     early_stop_delta: float = 5e-5,
     *,
     init_cloud_path: Optional[Path] = None,
@@ -437,7 +437,7 @@ def run_gsplat_reconstruction(
     eff_depth_weight = settings.gsplat_depth_weight if depth_weight is None else float(depth_weight)
     eff_scale_reg = settings.gsplat_scale_reg_weight if scale_reg_weight is None else float(scale_reg_weight)
     eff_opacity_reg = settings.gsplat_opacity_reg_weight if opacity_reg_weight is None else float(opacity_reg_weight)
-    eff_cap = min(int(max_gaussians), int(settings.gsplat_mcmc_cap)) if eff_strategy == "mcmc" else int(max_gaussians)
+    eff_cap = min(int(max_gaussians), int(settings.gsplat_mcmc_cap)) if eff_strategy == "mcmc" else min(int(max_gaussians), 150_000)
     eff_cap = max(eff_cap, 100)
 
     # Fixed seeds so repeated scans of the exact same video produce consistent 3D geometry
@@ -452,7 +452,7 @@ def run_gsplat_reconstruction(
     cameras = parse_cameras_txt(txt_dir / "cameras.txt")
     poses = parse_images_txt(txt_dir / "images.txt")
 
-    init_cap = min(eff_cap, 45_000) if init_cloud_path is not None else eff_cap
+    init_cap = min(eff_cap, 65_000) if init_cloud_path is not None else eff_cap
     xyz_np, rgb_np, init_source = load_initial_points(colmap_dir, init_cloud_path=init_cloud_path, max_points=init_cap)
 
     # Pre-load the <=30 small frames onto device once
@@ -596,7 +596,7 @@ def run_gsplat_reconstruction(
     refine_start = min(100, max(25, iterations // 8))
     refine_every = min(100, max(25, iterations // 8))
     refine_stop = max(refine_start, int(iterations * 0.75))
-    reset_every = max(refine_every * 3, iterations // 2)
+    reset_every = (iterations + 1000) if init_source == "tsdf_warm_start" else max(refine_every * 3, iterations // 2)
 
     strategy = None
     strategy_state = None
@@ -614,14 +614,26 @@ def run_gsplat_reconstruction(
             strategy.check_sanity(params, optimizers)
             strategy_state = strategy.initialize_state()
         else:
-            strategy = DefaultStrategy(
-                refine_start_iter=refine_start,
-                refine_stop_iter=refine_stop,
-                refine_every=refine_every,
-                reset_every=reset_every,
-                absgrad=True,
-                verbose=False,
-            )
+            try:
+                strategy = DefaultStrategy(
+                    refine_start_iter=refine_start,
+                    refine_stop_iter=refine_stop,
+                    refine_every=refine_every,
+                    reset_every=reset_every,
+                    prune_opa=0.02,
+                    prune_scale3d=0.04,
+                    absgrad=True,
+                    verbose=False,
+                )
+            except TypeError:
+                strategy = DefaultStrategy(
+                    refine_start_iter=refine_start,
+                    refine_stop_iter=refine_stop,
+                    refine_every=refine_every,
+                    reset_every=reset_every,
+                    absgrad=True,
+                    verbose=False,
+                )
             strategy.check_sanity(params, optimizers)
             strategy_state = strategy.initialize_state(scene_scale=scene_radius)
     except Exception:
@@ -632,11 +644,13 @@ def run_gsplat_reconstruction(
     window_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
     window_steps = 0
     check_interval = min(50, max(10, iterations // 10))
-    min_early_stop_step = max(400, iterations // 2)
+    min_early_stop_step = max(800, int(iterations * 0.7))
     prev_window_loss = float("inf")
     final_loss = 0.0
     stopped_step = 0
     ssim_backend = _detect_ssim_backend()
+    min_log_s = math.log(max(scene_radius * 0.0008, 1e-5))
+    max_log_s = math.log(max(scene_radius * 0.035, 1e-3))
     amp_dtype = (
         torch.bfloat16
         if (device.type == "cuda" and torch.cuda.is_bf16_supported())
@@ -664,7 +678,7 @@ def run_gsplat_reconstruction(
 
         use_ed = view["depth"] is not None and view["depth_valid_count"] > 16 and eff_depth_weight > 0.0
         render_mode = "RGB+ED" if use_ed else "RGB"
-        scales_act = torch.exp(params["scales"].clamp(-8.0, 2.0))
+        scales_act = torch.exp(params["scales"].clamp(min_log_s, max_log_s))
         opacities_act = torch.sigmoid(params["opacities"])
 
         # Keep rasterization in float32 (gsplat requirement)
@@ -713,10 +727,14 @@ def run_gsplat_reconstruction(
             depth_l1 = torch.abs(pred_depth[d_mask] - view["depth"][d_mask]).mean() * inv_radius
             loss = loss + eff_depth_weight * depth_l1
 
-        # Tier 2: surface-flattening surfel regularization (prevents puffy/hollow shells)
+        # Tier 2: bounded anisotropy + max-scale + gentle min-scale regularization (stops razor spikes)
         if eff_scale_reg > 0.0:
-            scale_reg = scales_act.min(dim=-1).values.mean() * inv_radius
-            loss = loss + eff_scale_reg * scale_reg
+            max_s = scales_act.max(dim=-1).values
+            min_s = scales_act.min(dim=-1).values
+            aniso_pen = F.relu((max_s / min_s.clamp(min=1e-5)) - 3.0).mean()
+            max_s_pen = F.relu(max_s * inv_radius - 0.025).mean()
+            min_s_pen = min_s.mean() * inv_radius
+            loss = loss + eff_scale_reg * (0.4 * min_s_pen + 3.0 * max_s_pen + 0.6 * aniso_pen)
 
         # MCMC opacity sparsity regularization
         if eff_strategy == "mcmc" and eff_opacity_reg > 0.0:
@@ -758,14 +776,15 @@ def run_gsplat_reconstruction(
                     lr=cur_means_lr,
                 )
             else:
-                strategy.step_post_backward(
-                    params=params,
-                    optimizers=optimizers,
-                    state=strategy_state,
-                    step=step,
-                    info=info,
-                    packed=True,
-                )
+                if not (int(params["means"].shape[0]) >= eff_cap and step >= refine_start and step % refine_every == 0):
+                    strategy.step_post_backward(
+                        params=params,
+                        optimizers=optimizers,
+                        state=strategy_state,
+                        step=step,
+                        info=info,
+                        packed=True,
+                    )
 
         # Accumulate loss on device — ZERO per-step GPU->CPU syncs
         window_loss_sum = window_loss_sum + loss.detach().float()
@@ -787,7 +806,7 @@ def run_gsplat_reconstruction(
         if int(solid_mask.sum().item()) < 50:
             solid_mask = torch.ones_like(solid_mask, dtype=torch.bool)
         out_xyz = params["means"][solid_mask].detach().cpu().numpy()
-        out_scales = torch.exp(params["scales"][solid_mask].clamp(-8.0, 2.0)).detach().cpu().numpy()
+        out_scales = torch.exp(params["scales"][solid_mask].clamp(min_log_s, max_log_s)).detach().cpu().numpy()
         out_quats = F.normalize(params["quats"][solid_mask], dim=-1).detach().cpu().numpy()
         out_opacities = torch.sigmoid(params["opacities"][solid_mask]).detach().cpu().numpy()
         if eff_sh_degree > 0:
