@@ -312,6 +312,10 @@ def test_stage3_gsplat_v2_hybrid_warm_start_mcmc_depth_and_npz_export(tmp_path: 
             assert np.all(np.isfinite(saved["xyz"]))
             assert saved["rgb"].dtype == np.uint8
             assert saved["xyz"].shape == (64, 3)
+            assert saved["scales"].shape == (64, 3)
+            assert saved["quats"].shape == (64, 4)
+            assert saved["opacities"].shape == (64,)
+            assert saved["opacities"].dtype == np.uint8
 
         meta = json.loads((tmp_path / "gsplat_meta.json").read_text(encoding="utf-8"))
         assert meta["init_source"] == "tsdf_warm_start"
@@ -520,3 +524,97 @@ def test_fit_robust_affine_depth_rejects_outliers_and_handles_small_inputs():
     ca, cb = _fit_robust_affine_depth([1.0] * 15, [0.8] * 15)
     assert abs(ca - 0.8) < 1e-4
     assert cb == 0.0
+
+
+def test_splat_bin_codec_roundtrip():
+    import numpy as np
+    from app.services.mesh_codec import decode_twin_splat_bin, encode_twin_splat_bin
+
+    rng = np.random.default_rng(123)
+    n = 48
+    xyz = rng.uniform(-5.0, 5.0, size=(n, 3)).astype(np.float32)
+    scales = rng.uniform(0.05, 1.2, size=(n, 3)).astype(np.float32)
+    q = rng.normal(size=(n, 4)).astype(np.float32)
+    q /= np.linalg.norm(q, axis=1, keepdims=True)
+    rgba = rng.integers(20, 255, size=(n, 4), dtype=np.uint8)
+
+    b64 = encode_twin_splat_bin(xyz, scales, q, rgba)
+    dec = decode_twin_splat_bin(b64)
+    assert dec["count"] == n
+    assert np.max(np.abs(dec["xyz"] - xyz)) < 0.01
+    assert np.max(np.abs(dec["scales"] - scales)) < 0.05
+    # Quaternion sign invariance: |dot(q1, q2)| ~= 1.0
+    dots = np.abs(np.sum(dec["quats"] * q, axis=1))
+    assert float(dots.min()) > 0.995
+    assert np.array_equal(dec["rgba"], rgba)
+
+    # Empty splat guard
+    empty_dec = decode_twin_splat_bin(
+        encode_twin_splat_bin(
+            np.empty((0, 3), dtype=np.float32),
+            np.empty((0, 3), dtype=np.float32),
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0, 4), dtype=np.uint8),
+        )
+    )
+    assert empty_dec["count"] == 0
+
+
+def test_extract_food_splats_in_plate_frame_preserves_covariance(tmp_path: Path):
+    import numpy as np
+    from app.pipeline_c.stage4_volume import (
+        _quat_wxyz_to_rotmat,
+        extract_food_splats_in_plate_frame,
+    )
+
+    # Non-axis-aligned unit plane normal
+    n_vec = np.array([0.2, 0.9, -0.38729833], dtype=np.float64)
+    n_vec /= np.linalg.norm(n_vec)
+    d = 1.5
+    plane = (float(n_vec[0]), float(n_vec[1]), float(n_vec[2]), d)
+
+    # Build orthonormal plate basis identical to stage4_volume
+    nx, ny, nz = n_vec
+    ref = (1.0, 0.0, 0.0) if abs(nx) < 0.9 else (0.0, 1.0, 0.0)
+    u = np.cross(n_vec, np.array(ref))
+    u /= np.linalg.norm(u)
+    v = np.cross(n_vec, u)
+    M = np.stack([u, n_vec, v], axis=0)  # det = -1
+
+    rng = np.random.default_rng(7)
+    n_food = 32
+    food_pts_arr = rng.uniform(-2.0, 2.0, size=(n_food, 3))
+    # Shift food_pts onto positive side of plane
+    for i in range(n_food):
+        h = float(np.dot(food_pts_arr[i], n_vec) + d)
+        if h < 0.5:
+            food_pts_arr[i] += n_vec * (1.0 - h)
+    food_pts = [tuple(p.tolist()) for p in food_pts_arr]
+
+    scales = np.tile(np.array([[0.45, 0.12, 0.25]], dtype=np.float32), (n_food, 1))
+    quats = rng.normal(size=(n_food, 4)).astype(np.float64)
+    quats /= np.linalg.norm(quats, axis=1, keepdims=True)
+    rgb = np.full((n_food, 3), 230, dtype=np.uint8)
+    opacities = np.full((n_food,), 220, dtype=np.uint8)
+
+    npz_path = tmp_path / "cloud.npz"
+    np.savez_compressed(
+        str(npz_path),
+        xyz=food_pts_arr.astype(np.float32),
+        rgb=rgb,
+        scales=scales.astype(np.float32),
+        quats=quats.astype(np.float32),
+        opacities=opacities,
+    )
+
+    out = extract_food_splats_in_plate_frame(npz_path, cm_per_unit=1.0, plane=plane, food_pts=food_pts)
+    assert out is not None and out["count"] == n_food
+
+    # Verify Sigma_twin == M @ Sigma_world @ M.T for every single Gaussian
+    R_w = _quat_wxyz_to_rotmat(quats)
+    R_t = _quat_wxyz_to_rotmat(out["quats"].astype(np.float64))
+    S2 = np.diag(np.array([0.45, 0.12, 0.25], dtype=np.float64) ** 2)
+    for i in range(n_food):
+        cov_expected = M @ (R_w[i] @ S2 @ R_w[i].T) @ M.T
+        cov_actual = R_t[i] @ S2 @ R_t[i].T
+        assert float(np.max(np.abs(cov_expected - cov_actual))) < 1e-4

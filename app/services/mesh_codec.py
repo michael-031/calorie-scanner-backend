@@ -16,6 +16,7 @@ Wire layout (before zlib + base64):
 from __future__ import annotations
 
 import base64
+import math
 import struct
 import zlib
 
@@ -100,3 +101,105 @@ def decode_twin_mesh_bin(encoded_b64: str) -> TwinMesh:
         faces.append([int(i0), int(i1), int(i2)])
 
     return TwinMesh(vertices=vertices, faces=faces)
+
+
+_SPLAT_HEADER_FMT = "<8fI"
+_SPLAT_HEADER_SIZE = struct.calcsize(_SPLAT_HEADER_FMT)
+_SPLAT_FMT = "<3H3B4b4B"
+_SPLAT_SIZE = struct.calcsize(_SPLAT_FMT)
+
+
+def encode_twin_splat_bin(xyz, scales, quats, rgba) -> str:
+    """Compress anisotropic 3DGS splats into a base64 zlib-quantized binary payload.
+
+    Wire layout (before zlib + base64):
+        Header (36 bytes, little-endian):
+            min_x, min_y, min_z, sx, sy, sz, log_s_min, log_s_span : 8 x float32
+            n_splats                                               : uint32
+        Per splat (18 bytes):
+            qx, qy, qz      : 3 x uint16 (position in bbox)
+            ls0, ls1, ls2   : 3 x uint8  (log(scale_cm) quantized)
+            rw, rx, ry, rz  : 4 x int8   (unit quaternion wxyz in -127..127)
+            r, g, b, a      : 4 x uint8  (RGB + opacity 0..255)
+    """
+    import numpy as np  # type: ignore
+
+    pts = np.asarray(xyz, dtype=np.float32)
+    n = int(pts.shape[0]) if pts.ndim == 2 else 0
+    if n == 0:
+        header = struct.pack(_SPLAT_HEADER_FMT, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, -4.0, 4.0, 0)
+        return base64.b64encode(zlib.compress(header, level=6)).decode("ascii")
+
+    sc = np.clip(np.asarray(scales, dtype=np.float32), 1e-4, 50.0)
+    qt = np.asarray(quats, dtype=np.float32)
+    q_norm = np.linalg.norm(qt, axis=1, keepdims=True)
+    qt = qt / np.maximum(q_norm, 1e-8)
+    neg_w = qt[:, 0] < 0.0
+    qt[neg_w] = -qt[neg_w]
+
+    col = np.clip(np.rint(np.asarray(rgba, dtype=np.float32)), 0, 255).astype(np.uint8)
+
+    min_x, max_x = float(pts[:, 0].min()), float(pts[:, 0].max())
+    min_y, max_y = float(pts[:, 1].min()), float(pts[:, 1].max())
+    min_z, max_z = float(pts[:, 2].min()), float(pts[:, 2].max())
+    sx = max(max_x - min_x, 1e-6)
+    sy = max(max_y - min_y, 1e-6)
+    sz = max(max_z - min_z, 1e-6)
+
+    log_s = np.log(sc)
+    log_s_min = float(log_s.min())
+    log_s_max = float(log_s.max())
+    log_s_span = max(log_s_max - log_s_min, 1e-6)
+
+    qx = np.clip(np.rint(((pts[:, 0] - min_x) / sx) * 65535.0), 0, 65535).astype(np.uint16)
+    qy = np.clip(np.rint(((pts[:, 1] - min_y) / sy) * 65535.0), 0, 65535).astype(np.uint16)
+    qz = np.clip(np.rint(((pts[:, 2] - min_z) / sz) * 65535.0), 0, 65535).astype(np.uint16)
+    ls = np.clip(np.rint(((log_s - log_s_min) / log_s_span) * 255.0), 0, 255).astype(np.uint8)
+    qi = np.clip(np.rint(qt * 127.0), -127, 127).astype(np.int8)
+
+    buf = bytearray(_SPLAT_HEADER_SIZE + n * _SPLAT_SIZE)
+    struct.pack_into(_SPLAT_HEADER_FMT, buf, 0, min_x, min_y, min_z, sx, sy, sz, log_s_min, log_s_span, n)
+
+    off = _SPLAT_HEADER_SIZE
+    for i in range(n):
+        struct.pack_into(
+            _SPLAT_FMT,
+            buf,
+            off,
+            int(qx[i]), int(qy[i]), int(qz[i]),
+            int(ls[i, 0]), int(ls[i, 1]), int(ls[i, 2]),
+            int(qi[i, 0]), int(qi[i, 1]), int(qi[i, 2]), int(qi[i, 3]),
+            int(col[i, 0]), int(col[i, 1]), int(col[i, 2]), int(col[i, 3]),
+        )
+        off += _SPLAT_SIZE
+
+    return base64.b64encode(zlib.compress(bytes(buf), level=6)).decode("ascii")
+
+
+def decode_twin_splat_bin(encoded_b64: str) -> dict:
+    """Decode a base64 zlib-quantized `splat_bin` back into numpy arrays."""
+    import numpy as np  # type: ignore
+
+    raw = zlib.decompress(base64.b64decode(encoded_b64))
+    min_x, min_y, min_z, sx, sy, sz, log_s_min, log_s_span, n = struct.unpack_from(_SPLAT_HEADER_FMT, raw, 0)
+    xyz = np.empty((n, 3), dtype=np.float32)
+    scales = np.empty((n, 3), dtype=np.float32)
+    quats = np.empty((n, 4), dtype=np.float32)
+    rgba = np.empty((n, 4), dtype=np.uint8)
+
+    off = _SPLAT_HEADER_SIZE
+    for i in range(n):
+        qx, qy, qz, l0, l1, l2, rw, rx, ry, rz, r, g, b, a = struct.unpack_from(_SPLAT_FMT, raw, off)
+        off += _SPLAT_SIZE
+        xyz[i, 0] = min_x + (qx / 65535.0) * sx
+        xyz[i, 1] = min_y + (qy / 65535.0) * sy
+        xyz[i, 2] = min_z + (qz / 65535.0) * sz
+        scales[i, 0] = math.exp(log_s_min + (l0 / 255.0) * log_s_span)
+        scales[i, 1] = math.exp(log_s_min + (l1 / 255.0) * log_s_span)
+        scales[i, 2] = math.exp(log_s_min + (l2 / 255.0) * log_s_span)
+        q = np.array([rw, rx, ry, rz], dtype=np.float32) / 127.0
+        qn = float(np.linalg.norm(q)) or 1.0
+        quats[i] = q / qn
+        rgba[i] = [r, g, b, a]
+
+    return {"xyz": xyz, "scales": scales, "quats": quats, "rgba": rgba, "count": int(n)}

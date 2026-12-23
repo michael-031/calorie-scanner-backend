@@ -186,15 +186,33 @@ def compute_knn_initial_scales(xyz_np, scene_radius: float, k: int = 3):
     return np.repeat(log_s, 3, axis=1).astype(np.float32)
 
 
-def export_gaussians_npz(out_npz: Path, xyz, rgb, *, use_float16: bool = True) -> None:
-    """Write Gaussian centers + RGB [0,1] as compact binary `.npz` (~6x smaller, ~300x faster)."""
+def export_gaussians_npz(
+    out_npz: Path,
+    xyz,
+    rgb,
+    *,
+    scales=None,
+    quats=None,
+    opacities=None,
+    use_float16: bool = True,
+) -> None:
+    """Write Gaussian centers + RGB [0,1] (and optional scales/quats/opacities) as binary `.npz`."""
     import numpy as np  # type: ignore
 
     out_npz.parent.mkdir(parents=True, exist_ok=True)
     xyz_dtype = np.float16 if use_float16 else np.float32
     xyz_arr = np.asarray(xyz, dtype=xyz_dtype)
     rgb_arr = np.clip(np.round(np.asarray(rgb, dtype=np.float32) * 255.0), 0, 255).astype(np.uint8)
-    np.savez_compressed(str(out_npz), xyz=xyz_arr, rgb=rgb_arr)
+    payload: dict[str, object] = {"xyz": xyz_arr, "rgb": rgb_arr}
+    if scales is not None:
+        payload["scales"] = np.asarray(scales, dtype=np.float16)
+    if quats is not None:
+        payload["quats"] = np.asarray(quats, dtype=np.float16)
+    if opacities is not None:
+        payload["opacities"] = np.clip(
+            np.round(np.asarray(opacities, dtype=np.float32) * 255.0), 0, 255
+        ).astype(np.uint8)
+    np.savez_compressed(str(out_npz), **payload)
 
 
 def export_gaussians_ply(out_ply: Path, xyz, rgb) -> None:
@@ -290,9 +308,8 @@ def _prepare_aligned_colmap_depths(
         from app.pipeline_c.metric_depth import (
             collect_foreground_colmap_depths,
             predict_depth_maps_meters,
-            trimmed_median,
         )
-        from app.pipeline_c.tsdf_engine import _filter_depth_edges
+        from app.pipeline_c.tsdf_engine import _filter_depth_edges, _fit_robust_affine_depth
 
         depth_maps_m = predict_depth_maps_meters(images_dir, view_names)
         if not depth_maps_m:
@@ -308,8 +325,9 @@ def _prepare_aligned_colmap_depths(
             roi_margin=0.05,
         )
 
-        all_ratios: list[float] = []
-        frame_ratios: dict[str, list[float]] = {}
+        all_d: list[float] = []
+        all_z: list[float] = []
+        frame_pairs: dict[str, tuple[list[float], list[float]]] = {}
         for name in view_names:
             if name not in depth_maps_m or name not in poses:
                 continue
@@ -318,36 +336,45 @@ def _prepare_aligned_colmap_depths(
             if cam is None:
                 continue
             depth_np, dw, dh = depth_maps_m[name]
-            ratios: list[float] = []
+            xs: list[float] = []
+            ys: list[float] = []
             for u, v, zc in fg_obs.get(name, []):
                 px = max(0, min(dw - 1, int(round(u * (dw / float(cam.width))))))
                 py = max(0, min(dh - 1, int(round(v * (dh / float(cam.height))))))
                 d_pred = float(depth_np[py, px])
                 if np.isfinite(d_pred) and d_pred > 0.05 and zc > 0.01:
-                    r = zc / d_pred
-                    ratios.append(r)
-                    all_ratios.append(r)
-            frame_ratios[name] = ratios
+                    xs.append(d_pred)
+                    ys.append(zc)
+                    all_d.append(d_pred)
+                    all_z.append(zc)
+            frame_pairs[name] = (xs, ys)
 
-        if len(all_ratios) < 6:
+        if len(all_d) < 6:
             return {}
 
-        global_scale = max(0.01, min(100.0, trimmed_median(all_ratios, trim_fraction=0.25)))
+        ga, gb = _fit_robust_affine_depth(all_d, all_z)
         aligned: dict[str, object] = {}
         for name in view_names:
             if name not in depth_maps_m or name not in view_sizes:
                 continue
             depth_np, _, _ = depth_maps_m[name]
-            ratios = frame_ratios.get(name, [])
-            if len(ratios) >= 6:
-                scale_adj = max(
-                    0.75 * global_scale,
-                    min(1.35 * global_scale, trimmed_median(ratios, trim_fraction=0.25)),
+            xs, ys = frame_pairs.get(name, ([], []))
+            if len(xs) >= 15:
+                raw_fa, raw_fb = _fit_robust_affine_depth(xs, ys)
+                fa = max(0.5 * ga, min(1.8 * ga, raw_fa))
+                fb = (
+                    float(np.median(np.asarray(ys, dtype=np.float64) - fa * np.asarray(xs, dtype=np.float64)))
+                    if fa != raw_fa
+                    else raw_fb
                 )
             else:
-                scale_adj = global_scale
-            d_clean = np.where(np.isfinite(depth_np), depth_np, 0.0).astype(np.float32) * float(scale_adj)
-            d_clean = _filter_depth_edges(d_clean, rel_grad_thresh=0.04)
+                fa, fb = ga, gb
+            d_aligned = np.where(
+                np.isfinite(depth_np) & (depth_np > 0.05),
+                np.maximum(0.05, fa * depth_np + fb),
+                0.0,
+            ).astype(np.float32)
+            d_clean = _filter_depth_edges(d_aligned, rel_grad_thresh=0.04)
             tw, th = view_sizes[name]
             if d_clean.shape[1] != tw or d_clean.shape[0] != th:
                 d_pil = Image.fromarray(d_clean.astype(np.float32), mode="F").resize((tw, th), Image.NEAREST)
@@ -371,11 +398,11 @@ def run_gsplat_reconstruction(
     images_dir: Path,
     colmap_dir: Path,
     out_ply: Path,
-    iterations: int = 600,
+    iterations: int = 1200,
     max_gaussians: int = 200_000,
-    opacity_export_threshold: float = 0.25,
+    opacity_export_threshold: float = 0.05,
     max_train_res: int = 512,
-    early_stop_delta: float = 1e-4,
+    early_stop_delta: float = 5e-5,
     *,
     init_cloud_path: Optional[Path] = None,
     strategy_name: Optional[str] = None,
@@ -425,7 +452,7 @@ def run_gsplat_reconstruction(
     cameras = parse_cameras_txt(txt_dir / "cameras.txt")
     poses = parse_images_txt(txt_dir / "images.txt")
 
-    init_cap = min(eff_cap, 30_000) if init_cloud_path is not None else eff_cap
+    init_cap = min(eff_cap, 45_000) if init_cloud_path is not None else eff_cap
     xyz_np, rgb_np, init_source = load_initial_points(colmap_dir, init_cloud_path=init_cloud_path, max_points=init_cap)
 
     # Pre-load the <=30 small frames onto device once
@@ -605,7 +632,7 @@ def run_gsplat_reconstruction(
     window_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
     window_steps = 0
     check_interval = min(50, max(10, iterations // 10))
-    min_early_stop_step = max(250, iterations // 2)
+    min_early_stop_step = max(400, iterations // 2)
     prev_window_loss = float("inf")
     final_loss = 0.0
     stopped_step = 0
@@ -760,13 +787,23 @@ def run_gsplat_reconstruction(
         if int(solid_mask.sum().item()) < 50:
             solid_mask = torch.ones_like(solid_mask, dtype=torch.bool)
         out_xyz = params["means"][solid_mask].detach().cpu().numpy()
+        out_scales = torch.exp(params["scales"][solid_mask].clamp(-8.0, 2.0)).detach().cpu().numpy()
+        out_quats = F.normalize(params["quats"][solid_mask], dim=-1).detach().cpu().numpy()
+        out_opacities = torch.sigmoid(params["opacities"][solid_mask]).detach().cpu().numpy()
         if eff_sh_degree > 0:
             out_rgb = sh0_to_rgb(params["sh0"][solid_mask, 0]).detach().cpu().numpy()
         else:
             out_rgb = torch.sigmoid(params["colors"][solid_mask]).detach().cpu().numpy()
 
     if out_ply.suffix.lower() == ".npz":
-        export_gaussians_npz(out_ply, out_xyz, out_rgb)
+        export_gaussians_npz(
+            out_ply,
+            out_xyz,
+            out_rgb,
+            scales=out_scales,
+            quats=out_quats,
+            opacities=out_opacities,
+        )
     else:
         export_gaussians_ply(out_ply, out_xyz, out_rgb)
 

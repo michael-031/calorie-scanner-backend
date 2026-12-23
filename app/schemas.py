@@ -60,6 +60,9 @@ class DigitalTwinPreview(BaseModel):
     mesh: Optional[TwinMesh] = None
     # Opt-in zlib-quantized binary mesh (`?mesh_format=bin`)
     mesh_bin: Optional[str] = None
+    # Compressed anisotropic 3DGS splats (`<8fI` header + `<3H3B4b4B` per splat, zlib+base64)
+    splat_bin: Optional[str] = None
+    splat_count: int = 0
 
 
 class FoodItemEstimate(BaseModel):

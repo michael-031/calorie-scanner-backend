@@ -1148,6 +1148,190 @@ def _fit_local_plate_ring_plane(
         return None
 
 
+def _quat_wxyz_to_rotmat(q):
+    import numpy as np  # type: ignore
+
+    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    R = np.empty((len(q), 3, 3), dtype=np.float64)
+    R[:, 0, 0] = 1.0 - 2.0 * (yy + zz)
+    R[:, 0, 1] = 2.0 * (xy - wz)
+    R[:, 0, 2] = 2.0 * (xz + wy)
+    R[:, 1, 0] = 2.0 * (xy + wz)
+    R[:, 1, 1] = 1.0 - 2.0 * (xx + zz)
+    R[:, 1, 2] = 2.0 * (yz - wx)
+    R[:, 2, 0] = 2.0 * (xz - wy)
+    R[:, 2, 1] = 2.0 * (yz + wx)
+    R[:, 2, 2] = 1.0 - 2.0 * (xx + yy)
+    return R
+
+
+def _rotmat_to_quat_wxyz(R):
+    import numpy as np  # type: ignore
+
+    n = len(R)
+    q = np.empty((n, 4), dtype=np.float64)
+    for i in range(n):
+        m = R[i]
+        tr = m[0, 0] + m[1, 1] + m[2, 2]
+        if tr > 0.0:
+            s = math.sqrt(tr + 1.0) * 2.0
+            q[i, 0] = 0.25 * s
+            q[i, 1] = (m[2, 1] - m[1, 2]) / s
+            q[i, 2] = (m[0, 2] - m[2, 0]) / s
+            q[i, 3] = (m[1, 0] - m[0, 1]) / s
+        elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
+            s = math.sqrt(max(1.0 + m[0, 0] - m[1, 1] - m[2, 2], 1e-12)) * 2.0
+            q[i, 0] = (m[2, 1] - m[1, 2]) / s
+            q[i, 1] = 0.25 * s
+            q[i, 2] = (m[0, 1] + m[1, 0]) / s
+            q[i, 3] = (m[0, 2] + m[2, 0]) / s
+        elif m[1, 1] > m[2, 2]:
+            s = math.sqrt(max(1.0 + m[1, 1] - m[0, 0] - m[2, 2], 1e-12)) * 2.0
+            q[i, 0] = (m[0, 2] - m[2, 0]) / s
+            q[i, 1] = (m[0, 1] + m[1, 0]) / s
+            q[i, 2] = 0.25 * s
+            q[i, 3] = (m[1, 2] + m[2, 1]) / s
+        else:
+            s = math.sqrt(max(1.0 + m[2, 2] - m[0, 0] - m[1, 1], 1e-12)) * 2.0
+            q[i, 0] = (m[1, 0] - m[0, 1]) / s
+            q[i, 1] = (m[0, 2] + m[2, 0]) / s
+            q[i, 2] = (m[1, 2] + m[2, 1]) / s
+            q[i, 3] = 0.25 * s
+    norms = np.linalg.norm(q, axis=1, keepdims=True)
+    q = q / np.maximum(norms, 1e-8)
+    neg = q[:, 0] < 0.0
+    q[neg] = -q[neg]
+    return q.astype(np.float32)
+
+
+def extract_food_splats_in_plate_frame(
+    gsplat_npz_path: Path,
+    cm_per_unit: float,
+    plane: tuple[float, float, float, float],
+    food_pts: list[Point3D],
+    *,
+    max_splats: int = 16_000,
+) -> Optional[dict]:
+    """Crop trained 3DGS Gaussians to the food region and transform into plate-aligned cm frame.
+
+    Preserves full anisotropic covariance: `Sigma_twin = M @ Sigma_world @ M.T`, handling
+    the reflection in `M = [U; N; V]` cleanly via `R_twin = S_z @ (R_rh @ R_q) @ S_z` (det=+1).
+    """
+    if not food_pts or not gsplat_npz_path.exists() or gsplat_npz_path.suffix.lower() != ".npz":
+        return None
+    try:
+        import numpy as np  # type: ignore
+        from scipy.spatial import cKDTree  # type: ignore
+
+        with np.load(str(gsplat_npz_path)) as data:
+            if not all(k in data for k in ("xyz", "rgb", "scales", "quats", "opacities")):
+                return None
+            xyz_raw = np.asarray(data["xyz"], dtype=np.float64)
+            rgb_is_u8 = data["rgb"].dtype == np.uint8
+            rgb_raw = np.asarray(data["rgb"], dtype=np.float32)
+            scales_raw = np.asarray(data["scales"], dtype=np.float64)
+            quats_raw = np.asarray(data["quats"], dtype=np.float64)
+            opa_is_u8 = data["opacities"].dtype == np.uint8
+            opa_raw = np.asarray(data["opacities"], dtype=np.float32)
+
+        if len(xyz_raw) == 0:
+            return None
+        if not rgb_is_u8 and float(rgb_raw.max()) <= 1.0 + 1e-3:
+            rgb_raw = rgb_raw * 255.0
+        if opa_is_u8 or float(opa_raw.max()) > 1.0 + 1e-3:
+            opa_f = np.clip(opa_raw / 255.0, 0.0, 1.0)
+        else:
+            opa_f = np.clip(opa_raw, 0.0, 1.0)
+
+        xyz_cm = xyz_raw * float(cm_per_unit)
+        scales_cm = scales_raw * float(cm_per_unit)
+
+        nx, ny, nz, d = plane
+        ref = (1.0, 0.0, 0.0) if abs(nx) < 0.9 else (0.0, 1.0, 0.0)
+        ux = ny * ref[2] - nz * ref[1]
+        uy = nz * ref[0] - nx * ref[2]
+        uz = nx * ref[1] - ny * ref[0]
+        u_norm = math.sqrt(ux * ux + uy * uy + uz * uz) or 1.0
+        ux, uy, uz = ux / u_norm, uy / u_norm, uz / u_norm
+        vx = ny * uz - nz * uy
+        vy = nz * ux - nx * uz
+        vz = nx * uy - ny * ux
+
+        # Replicate exact plate center (cu, cv, ch) from compute_dimensions_and_preview
+        food_arr = np.asarray(food_pts, dtype=np.float64)
+        U_vec = np.array([ux, uy, uz], dtype=np.float64)
+        N_vec = np.array([nx, ny, nz], dtype=np.float64)
+        V_vec = np.array([vx, vy, vz], dtype=np.float64)
+        fu = food_arr @ U_vec
+        fv = food_arr @ V_vec
+        fh = np.maximum(0.0, food_arr @ N_vec + d)
+        cu = 0.5 * float(fu.max() + fu.min())
+        cv = 0.5 * float(fv.max() + fv.min())
+        ch = 0.5 * round(float(fh.max()), 1)
+
+        # Crop to food-only Gaussians near the segmented TSDF food points & above plate floor
+        finite = np.all(np.isfinite(xyz_cm), axis=1) & np.all(np.isfinite(scales_cm), axis=1) & np.all(np.isfinite(quats_raw), axis=1)
+        h_all = xyz_cm @ N_vec + d
+        cand_mask = finite & (opa_f >= 0.05) & (h_all >= -0.15)
+        if not np.any(cand_mask):
+            return None
+        cand_idx = np.nonzero(cand_mask)[0]
+        tree = cKDTree(food_arr)
+        dists, _ = tree.query(xyz_cm[cand_idx], k=1)
+        keep_idx = cand_idx[dists <= 1.2]
+        if len(keep_idx) < 16:
+            return None
+
+        sel_xyz = xyz_cm[keep_idx]
+        sel_scales = np.clip(scales_cm[keep_idx], 0.03, 2.5).astype(np.float32)
+        sel_quats = quats_raw[keep_idx]
+        sel_rgb = np.clip(np.rint(rgb_raw[keep_idx]), 0, 255).astype(np.uint8)
+        sel_opa = opa_f[keep_idx]
+
+        # Prioritize prominent splats if count exceeds max_splats
+        if len(keep_idx) > max_splats:
+            score = sel_opa * np.cbrt(np.maximum(sel_scales[:, 0] * sel_scales[:, 1] * sel_scales[:, 2], 1e-9))
+            top_order = np.argsort(score)[::-1][:max_splats]
+            sel_xyz = sel_xyz[top_order]
+            sel_scales = sel_scales[top_order]
+            sel_quats = sel_quats[top_order]
+            sel_rgb = sel_rgb[top_order]
+            sel_opa = sel_opa[top_order]
+
+        # Transform positions into plate-aligned Digital Twin frame [u - cu, h - ch, v - cv]
+        u_pos = sel_xyz @ U_vec - cu
+        h_pos = (sel_xyz @ N_vec + d) - ch
+        v_pos = sel_xyz @ V_vec - cv
+        twin_xyz = np.stack([u_pos, h_pos, v_pos], axis=1).astype(np.float32)
+
+        # Transform rotations preserving covariance: Sigma_twin = M @ Sigma_world @ M.T
+        q_norm = np.linalg.norm(sel_quats, axis=1, keepdims=True)
+        sel_quats = sel_quats / np.maximum(q_norm, 1e-8)
+        R_q = _quat_wxyz_to_rotmat(sel_quats)
+        R_rh = np.stack([U_vec, N_vec, -V_vec], axis=0)  # det = +1
+        R_g = np.einsum("ab,nbc->nac", R_rh, R_q)
+        # Apply S_z @ R_g @ S_z (flips row 2 and col 2, keeping det=+1 and exact covariance)
+        R_twin = R_g.copy()
+        R_twin[:, 2, :] = -R_twin[:, 2, :]
+        R_twin[:, :, 2] = -R_twin[:, :, 2]
+        twin_quats = _rotmat_to_quat_wxyz(R_twin)
+
+        alpha_u8 = np.clip(np.rint(sel_opa * 255.0), 0, 255).astype(np.uint8)[:, None]
+        twin_rgba = np.concatenate([sel_rgb, alpha_u8], axis=1)
+        return {
+            "xyz": twin_xyz,
+            "scales": sel_scales,
+            "quats": twin_quats,
+            "rgba": twin_rgba,
+            "count": int(len(twin_xyz)),
+        }
+    except Exception:
+        return None
+
+
 def estimate_volume_cm3(
     ply_path: Path,
     scale_json: Path,
@@ -1159,6 +1343,7 @@ def estimate_volume_cm3(
     food_box_2d: Optional[list[float]] = None,
     plate_box_2d: Optional[list[float]] = None,
     ref_image_name: Optional[str] = None,
+    gsplat_npz_path: Optional[Path] = None,
     container_type: str = "plate",
 ) -> dict:
     """Segment food from table/plate via RANSAC + 2D->3D Food Masking + multi-cluster DBSCAN."""
@@ -1340,6 +1525,23 @@ def estimate_volume_cm3(
     dimensions_cm, preview_points, mesh = compute_dimensions_and_preview(
         food_pts, plane, food_colors=food_colors
     )
+    splat_bin: Optional[str] = None
+    splat_count = 0
+    if gsplat_npz_path is not None and gsplat_npz_path.exists():
+        splat_data = extract_food_splats_in_plate_frame(
+            gsplat_npz_path, cm_per_unit, plane, food_pts
+        )
+        if splat_data is not None and splat_data["count"] > 0:
+            from app.services.mesh_codec import encode_twin_splat_bin
+
+            splat_bin = encode_twin_splat_bin(
+                splat_data["xyz"],
+                splat_data["scales"],
+                splat_data["quats"],
+                splat_data["rgba"],
+            )
+            splat_count = int(splat_data["count"])
+
     payload = {
         "volume_cm3": round(volume_cm3, 2),
         "dimensions_cm": dimensions_cm,
@@ -1353,6 +1555,8 @@ def estimate_volume_cm3(
         "cm_per_unit": cm_per_unit,
         "preview_points": preview_points,
         "mesh": mesh,
+        "splat_bin": splat_bin,
+        "splat_count": splat_count,
     }
     out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return payload
@@ -1369,6 +1573,7 @@ def main() -> None:
     parser.add_argument("--food-box-json", type=Path, default=None)
     parser.add_argument("--plate-box-json", type=Path, default=None)
     parser.add_argument("--ref-image-name", type=str, default=None)
+    parser.add_argument("--gsplat-npz", type=Path, default=None)
     parser.add_argument("--container-type", type=str, default="plate")
     args = parser.parse_args()
 
@@ -1394,6 +1599,7 @@ def main() -> None:
         food_box_2d=food_box_2d,
         plate_box_2d=plate_box_2d,
         ref_image_name=args.ref_image_name,
+        gsplat_npz_path=args.gsplat_npz,
         container_type=args.container_type,
     )
     print(

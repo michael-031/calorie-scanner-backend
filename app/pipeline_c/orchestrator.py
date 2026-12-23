@@ -597,7 +597,7 @@ async def run_3dgs_pipeline_job(
                                     frames_dir,
                                     colmap_dir,
                                     cloud_path,
-                                    iterations=min(settings.gsplat_iterations, 500),
+                                    iterations=settings.gsplat_iterations,
                                     max_gaussians=settings.max_gaussians,
                                     init_cloud_path=tsdf_seed_path,
                                     use_depth_supervision=True,
@@ -639,7 +639,7 @@ async def run_3dgs_pipeline_job(
                                     "--init-cloud",
                                     str(tsdf_seed_path),
                                     "--iterations",
-                                    str(min(settings.gsplat_iterations, 500)),
+                                    str(settings.gsplat_iterations),
                                     "--max-gaussians",
                                     str(settings.max_gaussians),
                                 ],
@@ -741,6 +741,8 @@ async def run_3dgs_pipeline_job(
             scale_method = "dry_run" if use_dry_run else "uncalibrated"
             preview_points: list[list[float]] = []
             twin_mesh: Optional[TwinMesh] = None
+            splat_bin: Optional[str] = None
+            splat_count = 0
             low_conf_container = eff_container == "bowl"
 
             with trace_stage("segment_and_volume", job_id=job_id, trace_id=tid, spans_out=spans):
@@ -757,6 +759,11 @@ async def run_3dgs_pipeline_job(
                 else:
                     extracted_s4 = sorted(frames_dir.glob("frame_*.jpg"))
                     ref_s4_name = extracted_s4[len(extracted_s4) // 2].name if extracted_s4 else None
+                    gsplat_splat_src = (
+                        cloud_path
+                        if (active_engine in ("hybrid", "gsplat") and cloud_path.exists())
+                        else None
+                    )
                     if use_inprocess:
                         from app.pipeline_c.stage4_volume import estimate_volume_cm3
 
@@ -771,6 +778,7 @@ async def run_3dgs_pipeline_job(
                                 food_box_2d=gemini_pred.food_box_2d if gemini_pred is not None else None,
                                 plate_box_2d=gemini_pred.plate_box_2d if gemini_pred is not None else None,
                                 ref_image_name=ref_s4_name,
+                                gsplat_npz_path=gsplat_splat_src,
                                 container_type=eff_container,
                             )
                     else:
@@ -788,6 +796,8 @@ async def run_3dgs_pipeline_job(
                             "--container-type",
                             eff_container,
                         ]
+                        if gsplat_splat_src is not None:
+                            stage4_args.extend(["--gsplat-npz", str(gsplat_splat_src)])
                         if ref_s4_name:
                             stage4_args.extend(["--ref-image-name", ref_s4_name])
                         if gemini_pred is not None and gemini_pred.plate_box_2d:
@@ -821,6 +831,8 @@ async def run_3dgs_pipeline_job(
                         vertices=raw_mesh.get("vertices") or [],
                         faces=raw_mesh.get("faces") or [],
                     )
+                    splat_bin = vol_data.get("splat_bin")
+                    splat_count = int(vol_data.get("splat_count") or 0)
                     scale_file = colmap_dir / "scale.json"
                     if scale_file.exists():
                         scale_method = json.loads(scale_file.read_text(encoding="utf-8")).get("method", "uncalibrated")
@@ -930,6 +942,8 @@ async def run_3dgs_pipeline_job(
                 point_count=len(preview_points),
                 points=preview_points,
                 mesh=twin_mesh,
+                splat_bin=splat_bin,
+                splat_count=splat_count,
             )
             estimate = NutritionEstimate(
                 food_label=display_label,

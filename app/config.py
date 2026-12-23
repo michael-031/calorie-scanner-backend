@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     # Pipeline C hardware limits & engine choices
     max_frames: int = 30
     max_frame_height: int = 720
-    gsplat_iterations: int = 800  # Accelerated visualization-only Engine B default
+    gsplat_iterations: int = 1200  # Accelerated hybrid 3DGS default
     max_gaussians: int = 200_000
     colmap_max_features: int = 2048
     default_3d_engine: str = "auto"  # auto | tsdf | gsplat | hybrid
@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     gsplat_sh_degree: int = 1
     gsplat_depth_weight: float = 0.1
     gsplat_scale_reg_weight: float = 0.05
-    gsplat_opacity_reg_weight: float = 0.01
+    gsplat_opacity_reg_weight: float = 0.003
     gsplat_warm_start_tsdf: bool = True
     pipeline_exec_mode: str = "inprocess"  # inprocess | subprocess
     sfm_max_frames: int = 18
