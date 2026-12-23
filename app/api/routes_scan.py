@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import shutil
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -77,23 +79,125 @@ async def search_food_nutrition(
         )
 
 
+_UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{12,32}$")
+
+
+def _scratch_root() -> Path:
+    root = settings.scratch_dir if settings.scratch_dir is not None else settings.runs_dir
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _resolve_staged_upload(upload_id: str) -> tuple[Path, Path, dict]:
+    """Validate and locate a previously staged upload directory and media file."""
+    cleaned = (upload_id or "").strip().lower()
+    if not _UPLOAD_ID_RE.match(cleaned):
+        raise HTTPException(status_code=400, detail="Invalid upload_id format.")
+    stage_dir = _scratch_root() / f".tmp_stage_{cleaned}"
+    meta_path = stage_dir / "meta.json"
+    if not meta_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Staged upload expired or not found. Please re-select your file.",
+        )
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        media_file = str(meta.get("media_file", ""))
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail="Staged upload metadata unreadable.") from exc
+    media_path = (stage_dir / media_file).resolve()
+    if not media_file or media_path.parent != stage_dir.resolve() or not media_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Staged upload expired or not found. Please re-select your file.",
+        )
+    return stage_dir, media_path, meta
+
+
+@router.post("/upload")
+async def stage_media_upload(file: UploadFile = File(...)) -> dict:
+    """Stage an uploaded photo/video immediately on drop so the UI confirms real server receipt."""
+    upload_id = uuid.uuid4().hex[:16]
+    stage_dir = _scratch_root() / f".tmp_stage_{upload_id}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_name = Path(file.filename or "media.bin").name
+    ext = Path(raw_name).suffix[:10] or ".bin"
+    if not re.match(r"^\.[A-Za-z0-9]+$", ext):
+        ext = ".bin"
+    media_path = stage_dir / f"media{ext}"
+
+    try:
+        size, digest = await stream_upload_to_file(file, media_path)
+        meta = {
+            "filename": raw_name,
+            "media_file": media_path.name,
+            "size_bytes": size,
+            "sha256": digest,
+        }
+        (stage_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+    return {
+        "upload_id": upload_id,
+        "filename": raw_name,
+        "size_bytes": size,
+        "sha256": digest,
+    }
+
+
+@router.delete("/upload/{upload_id}")
+async def delete_staged_upload(upload_id: str) -> dict:
+    """Remove an abandoned staged upload directory."""
+    cleaned = (upload_id or "").strip().lower()
+    if not _UPLOAD_ID_RE.match(cleaned):
+        raise HTTPException(status_code=400, detail="Invalid upload_id format.")
+    stage_dir = _scratch_root() / f".tmp_stage_{cleaned}"
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    return {"deleted": True}
+
+
 @router.post("/fast", response_model=ScanJob)
 async def scan_fast_photo(
-    image: UploadFile = File(...),
+    image: Optional[UploadFile] = File(default=None),
+    upload_id: Optional[str] = Form(default=None),
     food_hint: Optional[str] = Form(default=None),
     weight_override_g: Optional[float] = Form(default=None),
     x_gemini_key: Optional[str] = Header(default=None, alias="X-Gemini-Key"),
 ) -> ScanJob:
-    """Fast Mode: Streaming upload -> exact SHA-256 retry cache -> Vision AI / cached ONNX."""
+    """Fast Mode: Streaming upload (or staged upload_id) -> exact SHA-256 retry cache -> Vision AI."""
+    if image is None and not (upload_id or "").strip():
+        raise HTTPException(status_code=400, detail="Provide either 'image' file or 'upload_id'.")
+
     job_id = uuid.uuid4().hex[:12]
     trace_id = get_trace_id()
     spans: list[TraceSpan] = []
+
+    stage_dir: Optional[Path] = None
+    staged_path: Optional[Path] = None
+    staged_digest = ""
+    if image is None and upload_id:
+        stage_dir, staged_path, meta = _resolve_staged_upload(upload_id)
+        staged_digest = str(meta.get("sha256", ""))
+
     job = create_job(job_id, mode=ScanMode.FAST, dry_run=settings.dry_run_mode, trace_id=trace_id)
 
-    ext = Path(image.filename or "photo.jpg").suffix or ".jpg"
     with ephemeral_job_dir(job_id) as run_dir:
-        image_path = run_dir / f"input{ext}"
-        _size, digest = await stream_upload_to_file(image, image_path)
+        try:
+            if image is not None:
+                ext = Path(image.filename or "photo.jpg").suffix or ".jpg"
+                image_path = run_dir / f"input{ext}"
+                _size, digest = await stream_upload_to_file(image, image_path)
+            else:
+                assert staged_path is not None
+                image_path = run_dir / f"input{staged_path.suffix or '.jpg'}"
+                shutil.move(str(staged_path), str(image_path))
+                digest = staged_digest
+        finally:
+            if stage_dir is not None:
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
         # Exact SHA-256 retry cache (no perceptual hashing — never reuses across different portions)
         if not settings.dry_run_mode and not food_hint and not weight_override_g:
@@ -151,7 +255,8 @@ async def scan_fast_photo(
 @router.post("/3dgs", response_model=ScanJob)
 async def scan_3dgs_video(
     background_tasks: BackgroundTasks,
-    video: UploadFile = File(...),
+    video: Optional[UploadFile] = File(default=None),
+    upload_id: Optional[str] = Form(default=None),
     food_label: Optional[str] = Form(default=None),
     reference_cm: float = Form(default=5.0),
     plate_diameter_cm: Optional[float] = Form(default=None),
@@ -159,7 +264,15 @@ async def scan_3dgs_video(
     engine: Optional[str] = Form(default=None),
     x_gemini_key: Optional[str] = Header(default=None, alias="X-Gemini-Key"),
 ) -> ScanJob:
-    """High-Accuracy Mode: streaming upload -> ephemeral Engine A TSDF (or visual gsplat) pipeline."""
+    """High-Accuracy Mode: streaming upload (or staged upload_id) -> ephemeral Engine A TSDF pipeline."""
+    if video is None and not (upload_id or "").strip():
+        raise HTTPException(status_code=400, detail="Provide either 'video' file or 'upload_id'.")
+
+    stage_dir: Optional[Path] = None
+    staged_path: Optional[Path] = None
+    if video is None and upload_id:
+        stage_dir, staged_path, _meta = _resolve_staged_upload(upload_id)
+
     job_id = uuid.uuid4().hex[:12]
     trace_id = get_trace_id()
     job = create_job(job_id, mode=ScanMode.THREE_DGS, dry_run=settings.dry_run_mode, trace_id=trace_id)
@@ -167,9 +280,18 @@ async def scan_3dgs_video(
     scratch_root = settings.scratch_dir if settings.scratch_dir is not None else settings.runs_dir
     run_dir = scratch_root / f".tmp_upload_{job_id}"
     run_dir.mkdir(parents=True, exist_ok=True)
-    ext = Path(video.filename or "orbit.mp4").suffix or ".mp4"
-    video_path = run_dir / f"orbit{ext}"
-    await stream_upload_to_file(video, video_path)
+    try:
+        if video is not None:
+            ext = Path(video.filename or "orbit.mp4").suffix or ".mp4"
+            video_path = run_dir / f"orbit{ext}"
+            await stream_upload_to_file(video, video_path)
+        else:
+            assert staged_path is not None
+            video_path = run_dir / f"orbit{staged_path.suffix or '.mp4'}"
+            shutil.move(str(staged_path), str(video_path))
+    finally:
+        if stage_dir is not None:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
     background_tasks.add_task(
         run_3dgs_pipeline_job,

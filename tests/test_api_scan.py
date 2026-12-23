@@ -61,3 +61,58 @@ def test_3dgs_scan_executes_all_five_traced_stages(client):
 def test_missing_job_returns_404(client):
     resp = client.get("/api/v1/scan/does-not-exist")
     assert resp.status_code == 404
+
+
+def test_staged_upload_then_3dgs_scan_completes(client):
+    up = client.post(
+        "/api/v1/scan/upload",
+        files={"file": ("orbit.mp4", b"fake-mp4-bytes", "video/mp4")},
+    )
+    assert up.status_code == 200
+    body = up.json()
+    assert body["size_bytes"] == len(b"fake-mp4-bytes")
+    assert body["filename"] == "orbit.mp4"
+    upload_id = body["upload_id"]
+
+    resp = client.post(
+        "/api/v1/scan/3dgs",
+        data={"upload_id": upload_id, "food_label": "banana", "reference_cm": "5.0"},
+    )
+    assert resp.status_code == 200
+    job_id = resp.json()["job_id"]
+    job = client.get(f"/api/v1/scan/{job_id}").json()
+    assert job["status"] == "completed"
+    assert [s["stage"] for s in job["spans"]] == [
+        "extract_frames",
+        "colmap_poses",
+        "train_gsplat",
+        "segment_and_volume",
+        "nutrition_lookup",
+    ]
+
+
+def test_staged_upload_then_fast_scan_completes(client):
+    up = client.post(
+        "/api/v1/scan/upload",
+        files={"file": ("apple.jpg", b"fake-jpeg-bytes", "image/jpeg")},
+    )
+    assert up.status_code == 200
+    upload_id = up.json()["upload_id"]
+
+    resp = client.post(
+        "/api/v1/scan/fast",
+        data={"upload_id": upload_id, "food_hint": "apple", "weight_override_g": "200"},
+    )
+    assert resp.status_code == 200
+    job = resp.json()
+    assert job["status"] == "completed"
+    assert job["result"]["food_label"] == "Apple"
+    assert job["result"]["estimated_weight_g"] == 200.0
+
+
+def test_unknown_staged_upload_id_returns_404(client):
+    resp = client.post(
+        "/api/v1/scan/3dgs",
+        data={"upload_id": "0123456789abcdef", "reference_cm": "5.0"},
+    )
+    assert resp.status_code == 404
