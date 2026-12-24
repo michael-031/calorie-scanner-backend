@@ -770,9 +770,9 @@ def test_compute_food_centered_tsdf_roi_achieves_1mm_voxels_and_5mm_trunc():
         ref_image_name="frame_0001.jpg",
         resolution=256,
     )
-    assert 0.28 <= box_len <= 0.40
-    assert eff_voxel_m <= 0.0016  # ~1.1-1.5 mm voxels
-    assert eff_sdf_trunc_m <= 0.014  # ~12-13 mm truncation (down from 25 mm, prevents ghost canopies)
+    assert 0.45 <= box_len <= 0.70
+    assert eff_voxel_m <= 0.0028  # ~1.8-2.7 mm voxels (merges monocular jitter cleanly)
+    assert 0.024 <= eff_sdf_trunc_m <= 0.030  # 25 mm truncation prevents multi-layer spikes
     assert abs(float(center_m[2]) - 0.40) < 0.05
 
 
@@ -957,6 +957,33 @@ def test_strip_low_plate_floor_points_removes_cool_white_plate_under_rice():
     kept_pts, kept_cols = strip_low_plate_floor_points(pts, cols, plane)
     assert len(kept_pts) == 80
     assert all(p[2] >= 0.8 for p in kept_pts)
+
+
+def test_column_volume_and_mesh_reject_floating_7cm_monocular_ghost_spikes():
+    from app.pipeline_c.stage4_volume import (
+        compute_dimensions_and_preview,
+        compute_surface_column_volume_cm3,
+    )
+
+    plane = (0.0, 0.0, 1.0, 0.0)
+    pts: list[tuple[float, float, float]] = []
+    # Solid 8 cm x 8 cm x 2.0 cm rice pad (true volume = 128 cm^3)
+    for ix in range(16):
+        for iy in range(16):
+            for layer in (1.8, 1.9, 2.0, 2.1):
+                pts.append((ix * 0.5, iy * 0.5, layer))
+            # Add a floating monocular ghost layer at h = 7.9 cm on 1 out of 5 samples
+            pts.append((ix * 0.5, iy * 0.5, 7.9))
+
+    vol = compute_surface_column_volume_cm3(pts, plane, voxel_size_cm=0.5)
+    # Without high-spread p50 guard, vol would blow up to ~500 cm^3; with guard it stays near 128 cm^3!
+    assert 105.0 <= vol <= 155.0
+
+    dims, _preview, mesh = compute_dimensions_and_preview(pts, plane)
+    ys = [v[1] for v in mesh["vertices"]]
+    mesh_h = max(ys) - min(ys)
+    assert mesh_h <= 3.0
+
 
 
 

@@ -383,12 +383,18 @@ def _fill_interior_4way_gaps(
 
 
 def _robust_p92(values: list[float]) -> float:
-    """Unified p92 height estimator: rejects single floating outliers while matching mesh surface."""
+    """Robust column height estimator: rejects floating ghost layers when vertical spread is large."""
     if len(values) == 1:
         return values[0]
     ordered = sorted(values)
-    idx = min(len(ordered) - 1, int(0.92 * (len(ordered) - 1)))
-    return ordered[idx]
+    n = len(ordered)
+    p25 = ordered[int(0.25 * (n - 1))]
+    p50 = ordered[int(0.50 * (n - 1))]
+    p92 = ordered[min(n - 1, int(0.92 * (n - 1)))]
+    # Large vertical spread in a single column (>1.2 cm) indicates a floating monocular ghost layer
+    if n >= 4 and (p92 - p25) > 1.2:
+        return p50
+    return p92
 
 
 def compute_surface_column_volume_cm3(
@@ -433,8 +439,11 @@ def compute_surface_column_volume_cm3(
             cell_h[key] = hs[0]
         else:
             ordered = sorted(hs)
-            idx = min(len(ordered) - 1, int(height_percentile * (len(ordered) - 1)))
-            cell_h[key] = ordered[idx]
+            n_h = len(ordered)
+            p25 = ordered[int(0.25 * (n_h - 1))]
+            p50 = ordered[int(0.50 * (n_h - 1))]
+            p_hi = ordered[min(n_h - 1, int(height_percentile * (n_h - 1)))]
+            cell_h[key] = p50 if (n_h >= 4 and (p_hi - p25) > 1.2) else p_hi
 
     ks_u = [k[0] for k in cell_h]
     ks_v = [k[1] for k in cell_h]
@@ -496,13 +505,16 @@ def _build_mesh_numpy(
     iv = np.clip(np.rint((vs - v0) / cell).astype(np.int32), 1, nv - 2)
     flat_idx = iu * nv + iv
 
-    # Vectorized per-cell max/robust height & mean RGB via bincount / lexsort
+    # Vectorized per-cell robust height (switches to median p50 when vertical spread >1.2 cm)
     order = np.lexsort((hs, flat_idx))
     s_idx = flat_idx[order]
     s_h = hs[order]
     uniq_idx, starts, counts = np.unique(s_idx, return_index=True, return_counts=True)
-    p92_offsets = np.minimum(counts - 1, (0.92 * (counts - 1)).astype(np.int64))
-    p92_vals = s_h[starts + p92_offsets]
+    p25_vals = s_h[starts + (0.25 * (counts - 1)).astype(np.int64)]
+    p50_vals = s_h[starts + (0.50 * (counts - 1)).astype(np.int64)]
+    p92_vals = s_h[starts + np.minimum(counts - 1, (0.92 * (counts - 1)).astype(np.int64))]
+    noisy_col = (counts >= 4) & ((p92_vals - p25_vals) > 1.2)
+    cell_vals = np.where(noisy_col, p50_vals, p92_vals)
 
     occ = np.zeros((nu, nv), dtype=bool)
     grid_h = np.zeros((nu, nv), dtype=np.float64)
@@ -512,7 +524,7 @@ def _build_mesh_numpy(
     ui = uniq_idx // nv
     vi = uniq_idx % nv
     occ[ui, vi] = True
-    grid_h[ui, vi] = p92_vals
+    grid_h[ui, vi] = cell_vals
 
     cnt_all = np.bincount(flat_idx, minlength=nu * nv).astype(np.float64)
     for ch_i in range(3):
@@ -587,24 +599,33 @@ def _build_mesh_numpy(
     rim = occ[1:-1, 1:-1] & (n4_after < 4)
     grid_h[1:-1, 1:-1] = np.where(rim, grid_h[1:-1, 1:-1] * 0.72, grid_h[1:-1, 1:-1])
 
-    # Single edge-preserving height-only smooth pass (weight 6 center, 1 occupied neighbors)
-    w_sum = occ[1:-1, 1:-1].astype(np.float64) * 6.0
-    h_sum = grid_h[1:-1, 1:-1] * w_sum
-    for du in (-1, 0, 1):
-        for dv in (-1, 0, 1):
-            if du == 0 and dv == 0:
-                continue
-            sl_u = slice(1 + du, nu - 1 + du)
-            sl_v = slice(1 + dv, nv - 1 + dv)
-            m = occ[sl_u, sl_v].astype(np.float64)
-            h_sum += grid_h[sl_u, sl_v] * m
-            w_sum += m
-    valid_s = occ[1:-1, 1:-1] & (w_sum > 0)
-    grid_h[1:-1, 1:-1] = np.where(valid_s, h_sum / np.maximum(w_sum, 1.0), grid_h[1:-1, 1:-1])
+    # Clamp isolated height spikes before smoothing (prevents 7-8 cm stalagmite stretching)
+    if np.any(occ):
+        occ_hs = grid_h[occ]
+        h_cap = float(np.percentile(occ_hs, 95)) + 0.6
+        grid_h = np.where(occ, np.minimum(grid_h, h_cap), grid_h)
+
+    # Edge-preserving height-only smooth pass (2 passes on noisy clouds keep food organic, not spiky)
+    for _ in range(2):
+        w_sum = occ[1:-1, 1:-1].astype(np.float64) * 4.0
+        h_sum = grid_h[1:-1, 1:-1] * w_sum
+        for du in (-1, 0, 1):
+            for dv in (-1, 0, 1):
+                if du == 0 and dv == 0:
+                    continue
+                sl_u = slice(1 + du, nu - 1 + du)
+                sl_v = slice(1 + dv, nv - 1 + dv)
+                m = occ[sl_u, sl_v].astype(np.float64)
+                h_sum += grid_h[sl_u, sl_v] * m
+                w_sum += m
+        valid_s = occ[1:-1, 1:-1] & (w_sum > 0)
+        grid_h[1:-1, 1:-1] = np.where(valid_s, h_sum / np.maximum(w_sum, 1.0), grid_h[1:-1, 1:-1])
 
     peak = float(grid_h.max())
     if peak > 1e-4 and height_cm > 0:
-        grid_h *= height_cm / peak
+        # Never stretch a smooth dome upward by more than 1.15x toward a stray outlier spike
+        target_peak = min(height_cm, peak * 1.15)
+        grid_h *= target_peak / peak
 
     # Gentle contact shading (0.90x) for apron vertices
     apron = ~occ
@@ -1425,7 +1446,8 @@ def compute_dimensions_and_preview(
     hs = [p[2] for p in projected]
     span_u = max(us) - min(us)
     span_v = max(vs) - min(vs)
-    height_cm = max(hs)
+    hs_sorted = sorted(hs)
+    height_cm = hs_sorted[min(len(hs_sorted) - 1, int(0.98 * (len(hs_sorted) - 1)))]
 
     length_cm = round(max(span_u, span_v), 1)
     width_cm = round(min(span_u, span_v), 1)

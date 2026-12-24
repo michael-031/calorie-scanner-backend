@@ -147,7 +147,7 @@ def compute_food_centered_tsdf_roi(
                         roi_pts = pts_m_sparse[in_roi]
                         center_m = np.median(roi_pts, axis=0)
                         roi_dists = np.linalg.norm(roi_pts - center_m, axis=1)
-                        box_len = float(np.clip(np.percentile(roi_dists, 90) * 2.5, 0.28, 0.40))
+                        box_len = float(np.clip(np.percentile(roi_dists, 90) * 2.6, 0.45, 0.70))
 
             if center_m is None:
                 # Ray-cast through the center of `roi_box` at median foreground depth
@@ -157,7 +157,7 @@ def compute_food_centered_tsdf_roi(
                 yc = (vc - ref_cam.cy) / max(ref_cam.fy, 1e-6) * z_med_m
                 cam_pt = np.array([xc, yc, z_med_m], dtype=np.float64)
                 center_m = (cam_pt - t_ref) @ R_ref
-                box_len = 0.34
+                box_len = 0.50
 
     if center_m is None:
         if pts_m_sparse is not None and len(pts_m_sparse) > 0:
@@ -174,9 +174,9 @@ def compute_food_centered_tsdf_roi(
 
     assert box_len is not None
     eff_voxel_m = box_len / float(resolution)
-    # 8x voxel (~12 mm min) merges slight monocular depth jitter into one clean surface
-    # instead of splitting into floating double-layer ghost canopies
-    eff_sdf_trunc_m = max(eff_voxel_m * 8.0, 0.012)
+    # 25 mm minimum truncation ensures monocular DAv2-Small depth jitter across orbit views
+    # averages into ONE clean surface instead of tearing into multi-layer floating spikes
+    eff_sdf_trunc_m = max(eff_voxel_m * 10.0, 0.025)
     return center_m, box_len, eff_voxel_m, eff_sdf_trunc_m
 
 
