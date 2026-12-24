@@ -68,8 +68,8 @@ def _backproject_rgbd_to_world(
     return pts_world, cols
 
 
-def _filter_depth_edges(depth_m, rel_grad_thresh: float = 0.06):
-    """Zero out flying depth-edge pixels while preserving crisp food sidewalls."""
+def _filter_depth_edges(depth_m, rel_grad_thresh: float = 0.04):
+    """Zero out flying depth-edge pixels and suppress monocular depth jitter that causes ghost canopies."""
     import numpy as np  # type: ignore
 
     d = np.asarray(depth_m, dtype=np.float32).copy()
@@ -78,6 +78,7 @@ def _filter_depth_edges(depth_m, rel_grad_thresh: float = 0.06):
         import cv2  # type: ignore
 
         d = cv2.medianBlur(d, 3)
+        d = cv2.bilateralFilter(d, 5, 0.03, 4.0)
     except Exception:
         pass
 
@@ -173,8 +174,9 @@ def compute_food_centered_tsdf_roi(
 
     assert box_len is not None
     eff_voxel_m = box_len / float(resolution)
-    # 4.5x voxel (~5-6 mm on a 30 cm food cube) prevents bridging gaps between separated clumps
-    eff_sdf_trunc_m = max(eff_voxel_m * 4.5, 0.005)
+    # 8x voxel (~12 mm min) merges slight monocular depth jitter into one clean surface
+    # instead of splitting into floating double-layer ghost canopies
+    eff_sdf_trunc_m = max(eff_voxel_m * 8.0, 0.012)
     return center_m, box_len, eff_voxel_m, eff_sdf_trunc_m
 
 
@@ -361,7 +363,7 @@ def run_tsdf_reconstruction(
             np.maximum(0.05, fa * depth_np + fb),
             0.0,
         ).astype(np.float32)
-        depth_clean = _filter_depth_edges(depth_aligned, rel_grad_thresh=0.06)
+        depth_clean = _filter_depth_edges(depth_aligned, rel_grad_thresh=0.04)
 
         rgb_np = np.ascontiguousarray(
             np.asarray(Image.open(images_dir / name).convert("RGB").resize((w, h)), dtype=np.uint8)

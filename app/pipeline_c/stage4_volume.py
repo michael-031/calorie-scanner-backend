@@ -1073,8 +1073,17 @@ def build_true_3d_food_mesh_and_volume(
         if len(verts_np) < 4 or len(faces_np) < 4:
             return None
 
-        # Close open underside boundary loops with vertical plate-contact skirts + ear-clipped y=0 caps
+        # Close open underside boundary loops with vertical plate-contact skirts + ear-clipped y=0 caps.
+        # Guard against floating TSDF ghost canopies: if >25% of boundary vertices hover >1.5 cm above
+        # the plate floor, extruding them to y=0 would fabricate hollow vertical curtain walls/pillars.
         loops = _extract_boundary_loops(faces_np)
+        total_loop_verts = sum(len(lp) for lp in loops)
+        high_loop_verts = sum(
+            1 for lp in loops for vid in lp if float(verts_np[vid][1]) > 1.5
+        )
+        if total_loop_verts > 0 and (high_loop_verts / float(total_loop_verts)) > 0.25:
+            return None
+
         all_verts = verts_np.tolist()
         all_cols = cols_np.tolist()
         all_faces = faces_np.tolist()
@@ -2137,8 +2146,8 @@ def estimate_volume_cm3(
             if true_mesh.get("vertices") and true_mesh.get("faces"):
                 mesh = true_mesh
                 if mesh_vol_cm3 is not None and mesh_vol_cm3 > 0.5:
-                    # Sanity band: adopt watertight mesh volume when consistent with column integration
-                    if volume_cm3 <= 0.5 or (0.35 * volume_cm3 <= mesh_vol_cm3 <= 2.5 * volume_cm3):
+                    # Sanity band: reject TSDF mesh volume if it diverges >35% from robust column integral
+                    if volume_cm3 <= 0.5 or (0.50 * volume_cm3 <= mesh_vol_cm3 <= 1.35 * volume_cm3):
                         eff_vol = round(mesh_vol_cm3 * 0.78, 2) if container == "bowl" else mesh_vol_cm3
                         volume_cm3 = eff_vol
                         method = (

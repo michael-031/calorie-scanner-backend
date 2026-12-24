@@ -772,7 +772,7 @@ def test_compute_food_centered_tsdf_roi_achieves_1mm_voxels_and_5mm_trunc():
     )
     assert 0.28 <= box_len <= 0.40
     assert eff_voxel_m <= 0.0016  # ~1.1-1.5 mm voxels
-    assert eff_sdf_trunc_m <= 0.0075  # ~5-7 mm truncation (down from 25 mm)
+    assert eff_sdf_trunc_m <= 0.014  # ~12-13 mm truncation (down from 25 mm, prevents ghost canopies)
     assert abs(float(center_m[2]) - 0.40) < 0.05
 
 
@@ -913,6 +913,29 @@ def test_benchmark_scale_accuracy_summary_and_license_guard():
 
     ok_blocked, issues_blocked = verify_training_split_licenses(["nutrition5k", "MetaFood3D"])
     assert ok_blocked is False and len(issues_blocked) == 1
+
+
+def test_true_3d_tsdf_mesh_rejects_floating_canopy_instead_of_extruding_walls():
+    import numpy as np
+    import trimesh
+    from app.pipeline_c.stage4_volume import build_true_3d_food_mesh_and_volume
+
+    # Open floating sheet hovering at z = 7.0 cm above plate (mimics monocular TSDF ghost canopy)
+    grid = trimesh.creation.box(extents=[6.0, 6.0, 0.2])
+    grid.apply_translation([0.0, 0.0, 7.0])
+    top_only = grid.triangles_center[:, 2] > 7.05
+    canopy = trimesh.Trimesh(vertices=grid.vertices, faces=grid.faces[top_only], process=True)
+
+    m_xyz = np.asarray(canopy.vertices, dtype=np.float64)
+    m_faces = np.asarray(canopy.faces, dtype=np.int32)
+    m_rgb = np.full((len(m_xyz), 3), (235, 235, 230), dtype=np.uint8)
+    food_pts = [tuple(p.tolist()) for p in m_xyz]
+    plane = (0.0, 0.0, 1.0, 0.0)
+
+    # Must return None so Stage 4 falls back cleanly to gap-filled surface mesh instead of 7 cm walls
+    res = build_true_3d_food_mesh_and_volume(m_xyz, m_rgb, m_faces, plane, food_pts)
+    assert res is None
+
 
 
 
