@@ -937,6 +937,29 @@ def test_true_3d_tsdf_mesh_rejects_floating_canopy_instead_of_extruding_walls():
     assert res is None
 
 
+def test_strip_low_plate_floor_points_removes_cool_white_plate_under_rice():
+    from app.pipeline_c.stage4_volume import strip_low_plate_floor_points
+
+    plane = (0.0, 0.0, 1.0, 0.0)
+    pts: list[tuple[float, float, float]] = []
+    cols: list[tuple[int, int, int]] = []
+
+    # 80 warm cream rice points rising h = 0.8..2.2 cm
+    for i in range(80):
+        pts.append((float(i % 8) * 0.5, float(i // 8) * 0.5, 0.8 + (i % 5) * 0.3))
+        cols.append((156, 170, 174))  # R-B = -18 (warm relative to porcelain)
+
+    # 80 cool bluish-white glossy plate-floor bleed points at h = 0.05..0.25 cm
+    for i in range(80):
+        pts.append((float(i % 8) * 0.8 - 2.0, float(i // 8) * 0.8 - 2.0, 0.05 + (i % 4) * 0.05))
+        cols.append((153, 172, 183))  # R-B = -30 (cool blue-white plate!)
+
+    kept_pts, kept_cols = strip_low_plate_floor_points(pts, cols, plane)
+    assert len(kept_pts) == 80
+    assert all(p[2] >= 0.8 for p in kept_pts)
+
+
+
 
 
 

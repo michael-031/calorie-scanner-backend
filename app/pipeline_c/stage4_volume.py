@@ -1573,6 +1573,83 @@ def trim_plate_apron_points(
     return trimmed_pts, trimmed_cols
 
 
+def strip_low_plate_floor_points(
+    food_pts: list[Point3D],
+    food_colors: list[tuple[int, int, int]],
+    plane: tuple[float, float, float, float],
+    *,
+    plate_rgb_ref: Optional[tuple[float, float, float]] = None,
+) -> tuple[list[Point3D], list[tuple[int, int, int]]]:
+    """Remove flat glossy plate-floor bleed clinging to the bottom edge of the food mound.
+
+    Handles both high-contrast foods (chicken/greens on white plate) and the hardest case
+    (warm white rice on cool glossy white porcelain) using height + color/warmth separation
+    against the exposed plate color. Never drops thin flat foods when height is uniformly low.
+    """
+    if len(food_pts) < 40 or len(food_colors) != len(food_pts):
+        return food_pts, food_colors
+
+    nx, ny, nz, d = plane
+    hs = [max(0.0, nx * p[0] + ny * p[1] + nz * p[2] + d) for p in food_pts]
+    h_sorted = sorted(hs)
+    n = len(hs)
+    h_p95 = h_sorted[min(n - 1, int(0.95 * (n - 1)))]
+    # Preserve ultra-thin flat foods (e.g., thin omelet/tortilla/steak slice < 1.0 cm)
+    if h_p95 < 1.0:
+        return food_pts, food_colors
+
+    low_h_thresh = min(0.45, max(0.28, 0.25 * h_p95))
+
+    def _median_rgb(cols: list[tuple[int, int, int]]) -> tuple[float, float, float]:
+        m = len(cols) // 2
+        rs = sorted(c[0] for c in cols)
+        gs = sorted(c[1] for c in cols)
+        bs = sorted(c[2] for c in cols)
+        return (float(rs[m]), float(gs[m]), float(bs[m]))
+
+    def _rgb_dist(c1: tuple[float, float, float], c2: tuple[float, float, float]) -> float:
+        return math.sqrt((c1[0] - c2[0]) ** 2 + (c1[1] - c2[1]) ** 2 + (c1[2] - c2[2]) ** 2)
+
+    core_cols = [c for c, h in zip(food_colors, hs) if h >= 0.55 * h_p95]
+    if len(core_cols) < 12:
+        return food_pts, food_colors
+    core_rgb = _median_rgb(core_cols)
+    core_warmth = core_rgb[0] - core_rgb[2]
+
+    if plate_rgb_ref is not None:
+        plate_rgb = plate_rgb_ref
+    else:
+        low_cols = [c for c, h in zip(food_colors, hs) if h <= low_h_thresh]
+        if len(low_cols) < 12:
+            return food_pts, food_colors
+        plate_rgb = _median_rgb(low_cols)
+
+    plate_warmth = plate_rgb[0] - plate_rgb[2]
+    color_sep = _rgb_dist(core_rgb, plate_rgb)
+    warmth_sep = core_warmth - plate_warmth
+    if color_sep < 10.0 and warmth_sep < 5.0:
+        return food_pts, food_colors
+
+    kept_pts: list[Point3D] = []
+    kept_cols: list[tuple[int, int, int]] = []
+    for pt, col, h in zip(food_pts, food_colors, hs):
+        if h <= low_h_thresh:
+            cf = (float(col[0]), float(col[1]), float(col[2]))
+            d_plate = _rgb_dist(cf, plate_rgb)
+            d_core = _rgb_dist(cf, core_rgb)
+            c_warmth = cf[0] - cf[2]
+            is_plate_color = color_sep >= 14.0 and d_plate + 4.0 < d_core
+            is_cooler_porcelain = warmth_sep >= 5.0 and (c_warmth <= core_warmth - 4.0)
+            if is_plate_color or is_cooler_porcelain:
+                continue
+        kept_pts.append(pt)
+        kept_cols.append(col)
+
+    if len(kept_pts) < max(30, int(0.25 * n)):
+        return food_pts, food_colors
+    return kept_pts, kept_cols
+
+
 def _orient_plane_toward_cameras(
     a: float,
     b: float,
@@ -2095,6 +2172,7 @@ def estimate_volume_cm3(
                 food_pts = [food_pts[i] for i in keep_idx]
                 food_colors = [food_colors[i] for i in keep_idx]
         food_pts, food_colors = trim_plate_apron_points(food_pts, food_colors, plane)
+        food_pts, food_colors = strip_low_plate_floor_points(food_pts, food_colors, plane)
         volume_cm3 = compute_surface_column_volume_cm3(
             food_pts, plane, voxel_size_cm=voxel_size_cm
         )
@@ -2121,6 +2199,7 @@ def estimate_volume_cm3(
         food_pts = [p for c in clusters for p in c]
         food_colors = [color_by_pt.get(p, (232, 222, 200)) for p in food_pts]
         food_pts, food_colors = trim_plate_apron_points(food_pts, food_colors, plane)
+        food_pts, food_colors = strip_low_plate_floor_points(food_pts, food_colors, plane)
         volume_cm3 = compute_surface_column_volume_cm3(
             food_pts, plane, voxel_size_cm=voxel_size_cm
         )
