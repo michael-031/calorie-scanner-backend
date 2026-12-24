@@ -675,3 +675,246 @@ def test_extract_food_splats_filters_needle_spikes_and_sky_floaters(tmp_path: Pa
     ratios = out["scales"].max(axis=1) / np.maximum(out["scales"].min(axis=1), 1e-4)
     assert float(ratios.max()) <= 4.0 + 1e-4
 
+
+def test_apply_plate_food_mutual_exclusion_strips_utensil_and_rim():
+    import numpy as np
+    from app.pipeline_c.food_mask import apply_plate_food_mutual_exclusion
+
+    h, w = 100, 100
+    yy, xx = np.mgrid[0:h, 0:w]
+    plate = ((xx - 50) ** 2 + (yy - 50) ** 2) <= 40 ** 2
+    food = ((xx - 50) ** 2 + (yy - 50) ** 2) <= 18 ** 2
+    food[48:52, 85:90] = True  # plate-rim leak
+    utensil = np.zeros((h, w), dtype=bool)
+    utensil[45:55, 60:72] = True  # spoon overlap
+
+    clean_food, clean_plate = apply_plate_food_mutual_exclusion(
+        food, plate_mask=plate, utensil_mask=utensil
+    )
+
+    assert clean_food[50, 50]
+    assert not clean_food[50, 88]
+    assert not clean_food[50, 65]
+    assert clean_plate[50, 80]
+    assert not clean_plate[50, 50]
+    assert not clean_plate[50, 65]
+
+
+def test_fit_local_plate_ring_plane_uses_explicit_plate_mask(tmp_path: Path):
+    import numpy as np
+    from app.pipeline_c.stage4_volume import _fit_local_plate_ring_plane
+
+    sparse_txt = tmp_path / "sparse_txt"
+    sparse_txt.mkdir(parents=True)
+    # Pinhole camera looking along +Z from origin
+    (sparse_txt / "cameras.txt").write_text("1 PINHOLE 100 100 100.0 100.0 50.0 50.0\n", encoding="utf-8")
+    (sparse_txt / "images.txt").write_text("1 1 0 0 0 0 0 0 1 frame_0001.jpg\n\n", encoding="utf-8")
+
+    # Exposed plate lies at z = 30 cm; bogus tilted clutter lies outside plate_mask
+    rng = np.random.default_rng(7)
+    plate_xy = rng.uniform(-10.0, 10.0, size=(200, 2))
+    plate_pts = np.column_stack([plate_xy, np.full(200, 30.0)])
+    clutter_xy = rng.uniform(15.0, 25.0, size=(120, 2))
+    clutter_pts = np.column_stack([clutter_xy, 10.0 + 0.8 * clutter_xy[:, 0]])
+    clean_pts = np.vstack([plate_pts, clutter_pts])
+
+    # Explicit plate mask covers center 20..80 pixels where z=30 plate projects
+    plate_mask = np.zeros((100, 100), dtype=bool)
+    plate_mask[15:85, 15:85] = True
+
+    plane = _fit_local_plate_ring_plane(
+        clean_pts,
+        colmap_dir=tmp_path,
+        cm_per_unit=1.0,
+        food_box_2d=None,
+        plate_mask_2d=plate_mask,
+        ref_image_name="frame_0001.jpg",
+    )
+    assert plane is not None
+    a, b, c, d = plane
+    # Camera is at z=0, plate at z=30 -> normal points toward camera (0, 0, -1), d ~= +30
+    assert abs(a) < 0.05 and abs(b) < 0.05
+    assert c < -0.95
+    assert abs(d - 30.0) < 0.5
+
+
+def test_compute_food_centered_tsdf_roi_achieves_1mm_voxels_and_5mm_trunc():
+    import numpy as np
+    from app.pipeline_c.colmap_io import CameraIntrinsics, CameraPose
+    from app.pipeline_c.tsdf_engine import compute_food_centered_tsdf_roi
+
+    cam = CameraIntrinsics(1, "PINHOLE", 640, 480, 500.0, 500.0, 320.0, 240.0)
+    pose = CameraPose(1, "frame_0001.jpg", 1, (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    rng = np.random.default_rng(11)
+    # 12 cm rice clump at z=0.40 m plus wide 1.5 m room background points
+    food_pts = np.column_stack([
+        rng.uniform(-0.06, 0.06, size=80),
+        rng.uniform(-0.05, 0.05, size=80),
+        rng.uniform(0.38, 0.42, size=80),
+    ])
+    bg_pts = np.column_stack([
+        rng.uniform(-0.8, 0.8, size=200),
+        rng.uniform(-0.6, 0.6, size=200),
+        rng.uniform(0.6, 1.2, size=200),
+    ])
+    sparse_m = np.vstack([food_pts, bg_pts])
+
+    center_m, box_len, eff_voxel_m, eff_sdf_trunc_m = compute_food_centered_tsdf_roi(
+        sparse_m,
+        {1: cam},
+        {"frame_0001.jpg": pose},
+        ["frame_0001.jpg"],
+        z_med_m=0.40,
+        m_per_unit=1.0,
+        food_box_2d=[350.0, 350.0, 650.0, 650.0],
+        ref_image_name="frame_0001.jpg",
+        resolution=256,
+    )
+    assert 0.28 <= box_len <= 0.40
+    assert eff_voxel_m <= 0.0016  # ~1.1-1.5 mm voxels
+    assert eff_sdf_trunc_m <= 0.0075  # ~5-7 mm truncation (down from 25 mm)
+    assert abs(float(center_m[2]) - 0.40) < 0.05
+
+
+def test_true_3d_tsdf_mesh_preserves_two_separated_clumps_and_exact_watertight_volume(tmp_path: Path):
+    import numpy as np
+    import trimesh
+    from app.pipeline_c.stage4_volume import build_true_3d_food_mesh_and_volume
+
+    # Build two separated 3D open-bottom domes (two rice mounds) on z=0 separated by a 2 cm gap
+    box_a = trimesh.creation.box(extents=[4.0, 4.0, 3.0])
+    box_a.apply_translation([-3.0, 0.0, 1.5])
+    # Drop the bottom face (z=0) so it mimics an open top-view TSDF shell
+    keep_a = box_a.triangles_center[:, 2] > 0.05
+    mesh_a = trimesh.Trimesh(vertices=box_a.vertices, faces=box_a.faces[keep_a], process=True)
+
+    box_b = trimesh.creation.box(extents=[4.0, 4.0, 2.0])
+    box_b.apply_translation([3.0, 0.0, 1.0])
+    keep_b = box_b.triangles_center[:, 2] > 0.05
+    mesh_b = trimesh.Trimesh(vertices=box_b.vertices, faces=box_b.faces[keep_b], process=True)
+
+    combined = trimesh.util.concatenate([mesh_a, mesh_b])
+    m_xyz = np.asarray(combined.vertices, dtype=np.float64)
+    m_faces = np.asarray(combined.faces, dtype=np.int32)
+    m_rgb = np.full((len(m_xyz), 3), (242, 238, 228), dtype=np.uint8)
+    food_pts = [tuple(p.tolist()) for p in m_xyz]
+    plane = (0.0, 0.0, 1.0, 0.0)
+
+    res = build_true_3d_food_mesh_and_volume(m_xyz, m_rgb, m_faces, plane, food_pts)
+    assert res is not None
+    out_mesh, wt_vol_cm3, is_wt = res
+    assert is_wt is True
+    # True combined volume = (4*4*3) + (4*4*2) = 48 + 32 = 80.0 cm^3
+    assert wt_vol_cm3 is not None and 76.0 <= wt_vol_cm3 <= 84.0
+    # Verify the two clumps remain strictly separated (2 connected mesh components!)
+    out_v = np.asarray([[v[0], v[1], v[2]] for v in out_mesh["vertices"]], dtype=np.float64)
+    out_f = np.asarray(out_mesh["faces"], dtype=np.int32)
+    out_tm = trimesh.Trimesh(vertices=out_v, faces=out_f, process=True)
+    comps = out_tm.split(only_watertight=False)
+    assert len(comps) == 2
+
+
+def test_bake_multiview_uv_texture_atlas_projects_real_camera_rgb_under_budget(tmp_path: Path):
+    import base64
+    import io
+    import numpy as np
+    from PIL import Image
+    from app.pipeline_c.stage4_volume import bake_multiview_uv_texture_atlas
+
+    images_dir = tmp_path / "frames"
+    colmap_dir = tmp_path / "colmap"
+    sparse_txt = colmap_dir / "sparse_txt"
+    images_dir.mkdir(parents=True)
+    sparse_txt.mkdir(parents=True)
+
+    # Synthetic golden-brown grilled food frame (200x200)
+    img_np = np.full((200, 200, 3), (185, 115, 55), dtype=np.uint8)
+    img_np[70:130, 70:130] = (240, 232, 210)  # bright rice patch in center
+    Image.fromarray(img_np, mode="RGB").save(images_dir / "frame_0001.jpg", quality=95)
+    Image.fromarray(img_np, mode="RGB").save(images_dir / "frame_0002.jpg", quality=95)
+
+    (sparse_txt / "cameras.txt").write_text("1 PINHOLE 200 200 200.0 200.0 100.0 100.0\n", encoding="utf-8")
+    (sparse_txt / "images.txt").write_text(
+        "1 1 0 0 0 0 0 0 1 frame_0001.jpg\n\n"
+        "2 1 0 0 0 0 0 0 1 frame_0002.jpg\n\n",
+        encoding="utf-8",
+    )
+
+    # Flat food mesh at z=30 cm in world coords (plate plane normal = (0, 0, -1), d = 30)
+    plane = (0.0, 0.0, -1.0, 30.0)
+    food_pts = [(-3.0, -3.0, 28.0), (3.0, -3.0, 28.0), (3.0, 3.0, 28.0), (-3.0, 3.0, 28.0)]
+    mesh = {
+        "vertices": [
+            [-3.0, 1.0, -3.0, 200, 200, 200],
+            [3.0, 1.0, -3.0, 200, 200, 200],
+            [3.0, 1.0, 3.0, 200, 200, 200],
+            [-3.0, 1.0, 3.0, 200, 200, 200],
+        ],
+        "faces": [[0, 1, 2], [0, 2, 3]],
+    }
+
+    baked = bake_multiview_uv_texture_atlas(
+        mesh,
+        plane,
+        food_pts,
+        cm_per_unit=1.0,
+        images_dir=images_dir,
+        colmap_dir=colmap_dir,
+        tex_size=512,
+        max_views=2,
+    )
+    assert baked is not None
+    data_uri, bounds = baked
+    assert data_uri.startswith("data:image/")
+    assert len(bounds) == 4 and bounds[2] > 5.0 and bounds[3] > 5.0
+    assert len(data_uri) < 150_000  # Well under 150 KB budget
+
+    raw_b64 = data_uri.split(",", 1)[1]
+    decoded_img = Image.open(io.BytesIO(base64.b64decode(raw_b64)))
+    assert decoded_img.size == (512, 512)
+    center_rgb = decoded_img.getpixel((256, 256))
+    assert center_rgb[0] >= 210 and center_rgb[1] >= 200 and center_rgb[2] >= 180
+
+
+def test_fuse_plate_and_depth_scale_home_plate_weighting():
+    from app.pipeline_c.stage2_poses import fuse_plate_and_depth_scale
+
+    plate = {"method": "plate_box_anchor", "plate_diameter_cm": 24.5, "cm_per_colmap_unit": 10.0}
+    depth = {"method": "metric_depth_ai", "cm_per_colmap_unit": 12.0}
+
+    std = fuse_plate_and_depth_scale(plate, depth, home_plate_calibrated=False)
+    home = fuse_plate_and_depth_scale(plate, depth, home_plate_calibrated=True)
+    assert std is not None and home is not None
+    assert home["home_plate_calibrated"] is True
+    # Home-plate calibrated scale should pull significantly closer to exact plate anchor (10.0)
+    assert abs(home["cm_per_colmap_unit"] - 10.0) < abs(std["cm_per_colmap_unit"] - 10.0)
+
+
+def test_benchmark_scale_accuracy_summary_and_license_guard():
+    from scripts.benchmark_scale_accuracy import (
+        SampleResult,
+        compute_benchmark_summary,
+        verify_training_split_licenses,
+    )
+
+    samples = [
+        SampleResult("a.mp4", "cooked white rice", 80.0, 84.0, 4.0, 5.0, 98.8, "plate_depth_fusion", 11.2),
+        SampleResult("b.mp4", "grilled chicken", 150.0, 138.0, 12.0, 8.0, 145.0, "plate_depth_fusion", 13.4),
+    ]
+    summary = compute_benchmark_summary(samples)
+    assert summary["completed_count"] == 2
+    assert summary["mae_g"] == 8.0
+    assert summary["mape_pct"] == 6.5
+    assert summary["within_10pct_rate"] == 100.0
+    assert summary["passes_10pct_gate"] is True
+
+    ok_clean, issues_clean = verify_training_split_licenses(["nutrition5k", "foodseg103"])
+    assert ok_clean is True and issues_clean == []
+
+    ok_blocked, issues_blocked = verify_training_split_licenses(["nutrition5k", "MetaFood3D"])
+    assert ok_blocked is False and len(issues_blocked) == 1
+
+
+
+
+

@@ -21,15 +21,22 @@ from app.pipeline_c.colmap_io import CameraIntrinsics, CameraPose, parse_cameras
 Point3D = tuple[float, float, float]
 
 SAM_MODEL_ID = "Zigeng/SlimSAM-uniform-50"
+GDINO_MODEL_ID = "IDEA-Research/grounding-dino-tiny"      # Apache-2.0
+SAM2_VIDEO_MODEL_ID = "facebook/sam2.1-hiera-small"        # Apache-2.0
+
 _SAM_LOCK = threading.Lock()
 _SAM_CACHE: Optional[tuple[object, object, str]] = None
+_GDINO_CACHE: Optional[tuple[object, object, str]] = None
+_SAM2_CACHE: Optional[tuple[object, object, str]] = None
 
 
 def evict_sam_model() -> None:
-    """Release cached SlimSAM model from RAM/VRAM."""
-    global _SAM_CACHE
+    """Release cached SlimSAM, Grounding DINO, and SAM 2.1 models from RAM/VRAM."""
+    global _SAM_CACHE, _GDINO_CACHE, _SAM2_CACHE
     with _SAM_LOCK:
         _SAM_CACHE = None
+        _GDINO_CACHE = None
+        _SAM2_CACHE = None
     gc.collect()
     try:
         import torch  # type: ignore
@@ -38,6 +45,56 @@ def evict_sam_model() -> None:
             torch.cuda.empty_cache()
     except Exception:
         pass
+
+
+def _get_or_load_gdino():
+    global _GDINO_CACHE
+    if _GDINO_CACHE is not None:
+        return _GDINO_CACHE
+    with _SAM_LOCK:
+        if _GDINO_CACHE is not None:
+            return _GDINO_CACHE
+        import torch  # type: ignore
+        from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor  # type: ignore
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        processor = AutoProcessor.from_pretrained(GDINO_MODEL_ID)
+        model = AutoModelForZeroShotObjectDetection.from_pretrained(GDINO_MODEL_ID).to(device)
+        model.eval()
+        _GDINO_CACHE = (processor, model, device)
+        return _GDINO_CACHE
+
+
+def _get_or_load_sam2_video():
+    global _SAM2_CACHE
+    if _SAM2_CACHE is not None:
+        return _SAM2_CACHE
+    with _SAM_LOCK:
+        if _SAM2_CACHE is not None:
+            return _SAM2_CACHE
+        import torch  # type: ignore
+        from transformers import Sam2VideoModel, Sam2VideoProcessor  # type: ignore
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        dtype = torch.bfloat16 if device == "cuda" else torch.float32
+        processor = Sam2VideoProcessor.from_pretrained(SAM2_VIDEO_MODEL_ID)
+        model = Sam2VideoModel.from_pretrained(SAM2_VIDEO_MODEL_ID).to(device, dtype=dtype)
+        lora_path = (settings.sam2_lora_checkpoint_path or "").strip()
+        if lora_path and Path(lora_path).exists():
+            try:
+                from peft import PeftModel  # type: ignore
+
+                model = PeftModel.from_pretrained(model, lora_path).to(device, dtype=dtype)
+            except Exception:
+                # Also support direct state_dict fine-tuned mask-decoder checkpoint
+                try:
+                    sd = torch.load(lora_path, map_location=device, weights_only=True)
+                    model.load_state_dict(sd, strict=False)
+                except Exception:
+                    pass
+        model.eval()
+        _SAM2_CACHE = (processor, model, device)
+        return _SAM2_CACHE
 
 
 def _should_use_sam() -> bool:
@@ -85,6 +142,283 @@ def _erode_mask_px(mask_bool, px: int = 3):
     except Exception:
         pass
     return mask_bool
+
+
+def apply_plate_food_mutual_exclusion(
+    food_mask,
+    plate_mask=None,
+    utensil_mask=None,
+    *,
+    rim_frac: float = 0.08,
+):
+    """Strip utensils & outer plate rim from food_mask, and compute exposed clean_plate_mask."""
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    food = np.asarray(food_mask, dtype=bool).copy()
+    h, w = food.shape[:2]
+
+    utensil = (
+        np.asarray(utensil_mask, dtype=bool)
+        if utensil_mask is not None
+        else np.zeros((h, w), dtype=bool)
+    )
+    food &= ~utensil
+
+    if plate_mask is None:
+        return food, np.zeros((h, w), dtype=bool)
+
+    plate = np.asarray(plate_mask, dtype=bool)
+    ys, xs = np.nonzero(plate)
+    if len(xs) >= 20:
+        plate_diag = float(np.hypot(xs.max() - xs.min(), ys.max() - ys.min()))
+        rim_px = max(4, int(round(plate_diag * rim_frac)))
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rim_px + 1, 2 * rim_px + 1))
+        inner_plate = cv2.erode(plate.astype(np.uint8), k, iterations=1).astype(bool)
+        plate_rim = plate & (~inner_plate)
+        carved_food = food & (~plate_rim)
+        if float(carved_food.mean()) >= 0.005:
+            food = carved_food
+
+    clean_plate = plate & (~food) & (~utensil)
+    return food, clean_plate
+
+
+def detect_plate_and_food_boxes_gdino(
+    image_bgr,
+    *,
+    food_hints: Optional[list[str]] = None,
+    box_threshold: float = 0.28,
+    text_threshold: float = 0.22,
+) -> dict[str, list[list[float]]]:
+    """Use Apache-2.0 Grounding DINO to detect pixel boxes for plate, utensils, and food items."""
+    import inspect
+    import cv2  # type: ignore
+    import torch  # type: ignore
+    from PIL import Image  # type: ignore
+
+    processor, model, device = _get_or_load_gdino()
+    rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+    pil_img = Image.fromarray(rgb)
+    h, w = image_bgr.shape[:2]
+
+    tableware_terms = ["plate", "bowl", "spoon", "fork", "knife"]
+    food_terms = [t.strip().lower() for t in (food_hints or []) if t.strip()]
+    if "food" not in food_terms:
+        food_terms.append("food")
+    prompt = ". ".join(tableware_terms + food_terms) + "."
+
+    inputs = processor(images=pil_img, text=prompt, return_tensors="pt").to(device)
+    with torch.inference_mode():
+        outputs = model(**inputs)
+
+    post_fn = processor.post_process_grounded_object_detection
+    sig = inspect.signature(post_fn)
+    post_kwargs = {
+        "text_threshold": text_threshold,
+        "target_sizes": [(h, w)],
+    }
+    if "threshold" in sig.parameters:
+        post_kwargs["threshold"] = box_threshold
+    else:
+        post_kwargs["box_threshold"] = box_threshold
+    res = post_fn(outputs, inputs.input_ids, **post_kwargs)[0]
+
+    plate_boxes: list[list[float]] = []
+    utensil_boxes: list[list[float]] = []
+    food_boxes: list[list[float]] = []
+
+    raw_labels = res.get("text_labels") or res.get("labels") or []
+    for box, label in zip(res["boxes"].tolist(), raw_labels):
+        lbl = str(label).lower()
+        if any(k in lbl for k in ("plate", "bowl")):
+            plate_boxes.append([float(v) for v in box])
+        elif any(k in lbl for k in ("spoon", "fork", "knife")):
+            utensil_boxes.append([float(v) for v in box])
+        else:
+            food_boxes.append([float(v) for v in box])
+
+    return {"plate": plate_boxes, "utensil": utensil_boxes, "food": food_boxes}
+
+
+def propagate_grounded_sam2_masks(
+    images_dir: Path,
+    frame_names: list[str],
+    ref_name: str,
+    *,
+    food_box_2d: Optional[list[float]] = None,
+    plate_box_2d: Optional[list[float]] = None,
+    food_hints: Optional[list[str]] = None,
+) -> Optional[tuple[dict[str, object], dict[str, object]]]:
+    """Track plate, utensils, and food items across all orbit frames with SAM 2.1 Video."""
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+    import torch  # type: ignore
+    from PIL import Image  # type: ignore
+
+    if not frame_names or ref_name not in frame_names:
+        return None
+
+    pil_frames: list[Image.Image] = []
+    valid_names: list[str] = []
+    ref_bgr = None
+    for name in frame_names:
+        p = images_dir / name
+        if not p.exists():
+            continue
+        bgr = cv2.imread(str(p))
+        if bgr is None:
+            continue
+        if name == ref_name:
+            ref_bgr = bgr
+        pil_frames.append(Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
+        valid_names.append(name)
+
+    if ref_bgr is None or len(valid_names) < 2:
+        return None
+
+    h, w = ref_bgr.shape[:2]
+    ref_idx = valid_names.index(ref_name)
+
+    det = detect_plate_and_food_boxes_gdino(ref_bgr, food_hints=food_hints)
+    food_boxes = list(det["food"])
+    plate_boxes = list(det["plate"])
+    utensil_boxes = list(det["utensil"])
+
+    if food_box_2d and len(food_box_2d) == 4:
+        ymin, xmin, ymax, xmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in food_box_2d]
+        food_boxes.insert(0, [xmin * w, ymin * h, xmax * w, ymax * h])
+    if plate_box_2d and len(plate_box_2d) == 4 and not plate_boxes:
+        ymin, xmin, ymax, xmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in plate_box_2d]
+        plate_boxes.append([xmin * w, ymin * h, xmax * w, ymax * h])
+
+    if not food_boxes:
+        return None
+
+    all_boxes: list[list[float]] = []
+    obj_roles: dict[int, str] = {}
+    next_id = 1
+    for b in food_boxes[:4]:
+        all_boxes.append(b)
+        obj_roles[next_id] = "food"
+        next_id += 1
+    for b in plate_boxes[:1]:
+        all_boxes.append(b)
+        obj_roles[next_id] = "plate"
+        next_id += 1
+    for b in utensil_boxes[:3]:
+        all_boxes.append(b)
+        obj_roles[next_id] = "utensil"
+        next_id += 1
+
+    processor, model, device = _get_or_load_sam2_video()
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    session = processor.initialize_inference_session(video=pil_frames, device=device)
+    processor.add_inputs_to_inference_session(
+        inference_session=session,
+        frame_idx=ref_idx,
+        obj_ids=list(obj_roles.keys()),
+        input_boxes=[all_boxes],
+    )
+
+    food_masks_by_image: dict[str, object] = {}
+    plate_masks_by_image: dict[str, object] = {}
+
+    def _collect_frame(f_idx: int, out) -> None:
+        masks = processor.post_process_masks(
+            [out.pred_masks],
+            original_sizes=[[h, w]],
+            binarize=True,
+        )[0]
+        f_union = np.zeros((h, w), dtype=bool)
+        p_union = np.zeros((h, w), dtype=bool)
+        u_union = np.zeros((h, w), dtype=bool)
+        for i, oid in enumerate(obj_roles.keys()):
+            m = masks[i, 0].detach().cpu().numpy().astype(bool)
+            role = obj_roles[oid]
+            if role == "food":
+                f_union |= m
+            elif role == "plate":
+                p_union |= m
+            else:
+                u_union |= m
+        clean_food, clean_plate = apply_plate_food_mutual_exclusion(
+            f_union,
+            plate_mask=p_union if np.any(p_union) else None,
+            utensil_mask=u_union if np.any(u_union) else None,
+        )
+        name = valid_names[f_idx]
+        food_masks_by_image[name] = clean_food
+        plate_masks_by_image[name] = clean_plate
+
+    with torch.inference_mode(), torch.autocast(device_type=device, dtype=dtype):
+        for out in model.propagate_in_video_iterator(inference_session=session, start_frame_idx=ref_idx):
+            _collect_frame(out.frame_idx, out)
+        if ref_idx > 0:
+            for out in model.propagate_in_video_iterator(
+                inference_session=session, start_frame_idx=ref_idx, reverse=True
+            ):
+                _collect_frame(out.frame_idx, out)
+
+    processor.reset_inference_session(session)
+    return food_masks_by_image, plate_masks_by_image
+
+
+def try_grounded_sam2_multiview_masks(
+    images_dir: Optional[Path],
+    colmap_dir: Optional[Path],
+    *,
+    food_box_2d: Optional[list[float]] = None,
+    plate_box_2d: Optional[list[float]] = None,
+    food_hints: Optional[list[str]] = None,
+    ref_image_name: Optional[str] = None,
+    max_keyframes: int = 12,
+) -> Optional[tuple[dict[str, object], dict[str, object], str]]:
+    """Run Grounded-SAM 2 once on calibrated orbit frames, returning (food_masks, plate_masks, ref_name)."""
+    if (
+        not _should_use_sam()
+        or images_dir is None
+        or colmap_dir is None
+        or not images_dir.exists()
+        or not (colmap_dir / "sparse_txt" / "images.txt").exists()
+    ):
+        return None
+    try:
+        poses = parse_images_txt(colmap_dir / "sparse_txt" / "images.txt")
+        if len(poses) < 2:
+            return None
+        pose_names = sorted(poses.keys())
+        if ref_image_name and ref_image_name in poses:
+            ref_name = ref_image_name
+        elif ref_image_name:
+            all_names = sorted(set(pose_names) | {ref_image_name})
+            t_idx = all_names.index(ref_image_name)
+            ref_name = min(pose_names, key=lambda pn: abs(all_names.index(pn) - t_idx))
+        else:
+            ref_name = pose_names[len(pose_names) // 2]
+
+        step = max(1, len(pose_names) // max_keyframes)
+        selected_names = pose_names[::step][:max_keyframes]
+        if ref_name not in selected_names:
+            selected_names.append(ref_name)
+            selected_names.sort()
+
+        res = propagate_grounded_sam2_masks(
+            images_dir,
+            selected_names,
+            ref_name,
+            food_box_2d=food_box_2d,
+            plate_box_2d=plate_box_2d,
+            food_hints=food_hints,
+        )
+        if res is None:
+            return None
+        food_masks, plate_masks = res
+        if len(food_masks) < 2:
+            return None
+        return food_masks, plate_masks, ref_name
+    except Exception:
+        return None
 
 
 def segment_food_mask_grabcut(
@@ -441,10 +775,13 @@ def run_multiview_food_carving(
     images_dir: Optional[Path],
     colmap_dir: Optional[Path],
     food_box_2d: Optional[list[float]] = None,
+    plate_box_2d: Optional[list[float]] = None,
+    food_hints: Optional[list[str]] = None,
+    precomputed_masks: Optional[dict[str, object]] = None,
     ref_image_name: Optional[str] = None,
-    max_keyframes: int = 5,
+    max_keyframes: int = 12,
 ) -> tuple[list[Point3D], list[tuple[int, int, int]]]:
-    """Segment food on 3-5 orbit frames using all-frame 3D-reprojected boxes + GrabCut."""
+    """Segment food across orbit frames via Grounded-SAM 2 (GPU) or SlimSAM/GrabCut fallback."""
     if (
         images_dir is None
         or colmap_dir is None
@@ -480,39 +817,61 @@ def run_multiview_food_carving(
     selected_names = pose_names[::step][:max_keyframes]
     if ref_name not in selected_names:
         selected_names.append(ref_name)
+        selected_names.sort()
 
     inv = 1.0 / cm_per_unit
     pts_colmap: list[Point3D] = [(x * inv, y * inv, z * inv) for x, y, z in points_cm]
     ref_pose = poses.get(ref_name)
     ref_cam = cameras.get(ref_pose.camera_id) if ref_pose else None
 
-    masks_by_image: dict[str, object] = {}
+    masks_by_image: dict[str, object] = dict(precomputed_masks) if precomputed_masks else {}
     box_masks_by_image: dict[str, object] = {}
-    for name in selected_names:
-        img_path = images_dir / name
-        if not img_path.exists():
-            continue
-        bgr = cv2.imread(str(img_path))
-        if bgr is None:
-            continue
-        # Reproject 3D food box from `ref_name` into every other keyframe
-        if name == ref_name:
-            box = food_box_2d
-        elif food_box_2d and ref_pose is not None and ref_cam is not None:
-            dst_pose = poses.get(name)
-            dst_cam = cameras.get(dst_pose.camera_id) if dst_pose else None
-            box = (
-                project_3d_box_to_view_box_norm1000(
-                    pts_colmap, ref_cam, ref_pose, food_box_2d, dst_cam, dst_pose
-                )
-                if (dst_pose is not None and dst_cam is not None)
-                else None
+
+    if len(masks_by_image) < 2 and _should_use_sam():
+        try:
+            gsam2_out = propagate_grounded_sam2_masks(
+                images_dir,
+                selected_names,
+                ref_name,
+                food_box_2d=food_box_2d,
+                plate_box_2d=plate_box_2d,
+                food_hints=food_hints,
             )
-        else:
-            box = None
-        masks_by_image[name] = segment_food_mask_grabcut(bgr, box_norm_1000=box)
-        if box and len(box) == 4:
-            box_masks_by_image[name] = _make_padded_box_mask(bgr.shape[0], bgr.shape[1], box, pad_frac=0.04)
+            if gsam2_out is not None:
+                masks_by_image, _plate_masks = gsam2_out
+        except Exception:
+            masks_by_image = {}
+
+    if len(masks_by_image) < 2:
+        fallback_step = max(1, len(pose_names) // 5)
+        fallback_names = pose_names[::fallback_step][:5]
+        if ref_name not in fallback_names:
+            fallback_names.append(ref_name)
+        for name in fallback_names:
+            img_path = images_dir / name
+            if not img_path.exists():
+                continue
+            bgr = cv2.imread(str(img_path))
+            if bgr is None:
+                continue
+            # Reproject 3D food box from `ref_name` into every other keyframe
+            if name == ref_name:
+                box = food_box_2d
+            elif food_box_2d and ref_pose is not None and ref_cam is not None:
+                dst_pose = poses.get(name)
+                dst_cam = cameras.get(dst_pose.camera_id) if dst_pose else None
+                box = (
+                    project_3d_box_to_view_box_norm1000(
+                        pts_colmap, ref_cam, ref_pose, food_box_2d, dst_cam, dst_pose
+                    )
+                    if (dst_pose is not None and dst_cam is not None)
+                    else None
+                )
+            else:
+                box = None
+            masks_by_image[name] = segment_food_mask_grabcut(bgr, box_norm_1000=box)
+            if box and len(box) == 4:
+                box_masks_by_image[name] = _make_padded_box_mask(bgr.shape[0], bgr.shape[1], box, pad_frac=0.04)
 
     if len(masks_by_image) < 2:
         return points_cm, colors_rgb

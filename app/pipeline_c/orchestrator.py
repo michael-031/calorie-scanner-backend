@@ -32,6 +32,7 @@ from app.services.density import (
 )
 from app.services.gemini_vision import GeminiFoodPrediction, analyze_food_with_gemini
 from app.services.job_store import update_job_stage
+from app.services.nutrition_validation import validate_atwater
 from app.services.storage import ephemeral_job_dir, save_eval_sample
 
 _CALIBRATED_METHODS = frozenset({
@@ -540,6 +541,10 @@ async def run_3dgs_pipeline_job(
             active_engine = _select_3d_engine(engine)
             stage3_out = cloud_path
             tsdf_seed_path = run_dir / "tsdf_seed.npz"
+            extracted_s3 = sorted(frames_dir.glob("frame_*.jpg"))
+            ref_s3_name = extracted_s3[len(extracted_s3) // 2].name if extracted_s3 else None
+            s3_food_box = gemini_pred.food_box_2d if gemini_pred is not None else None
+            s3_plate_box = gemini_pred.plate_box_2d if gemini_pred is not None else None
             with trace_stage("train_gsplat", job_id=job_id, trace_id=tid, spans_out=spans):
                 if use_dry_run:
                     await asyncio.sleep(0.01)
@@ -556,6 +561,9 @@ async def run_3dgs_pipeline_job(
                                 cloud_path,
                                 colmap_dir / "scale.json",
                                 max_keyframes=tsdf_kf,
+                                food_box_2d=s3_food_box,
+                                plate_box_2d=s3_plate_box,
+                                ref_image_name=ref_s3_name,
                             )
                     else:
                         await asyncio.to_thread(
@@ -587,6 +595,9 @@ async def run_3dgs_pipeline_job(
                                 tsdf_seed_path,
                                 colmap_dir / "scale.json",
                                 max_keyframes=tsdf_kf,
+                                food_box_2d=s3_food_box,
+                                plate_box_2d=s3_plate_box,
+                                ref_image_name=ref_s3_name,
                             )
                         if _has_gsplat_cuda():
                             from app.pipeline_c.stage3_gsplat import run_gsplat_reconstruction
@@ -743,6 +754,8 @@ async def run_3dgs_pipeline_job(
             twin_mesh: Optional[TwinMesh] = None
             splat_bin: Optional[str] = None
             splat_count = 0
+            texture_b64: Optional[str] = None
+            texture_bounds: Optional[list[float]] = None
             low_conf_container = eff_container == "bowl"
 
             with trace_stage("segment_and_volume", job_id=job_id, trace_id=tid, spans_out=spans):
@@ -764,6 +777,11 @@ async def run_3dgs_pipeline_job(
                         if (active_engine in ("hybrid", "gsplat") and cloud_path.exists())
                         else None
                     )
+                    s4_food_hints: list[str] = []
+                    if gemini_pred is not None and gemini_pred.items:
+                        s4_food_hints = [it.label for it in gemini_pred.items if getattr(it, "label", None)]
+                    elif resolved_label:
+                        s4_food_hints = [resolved_label]
                     if use_inprocess:
                         from app.pipeline_c.stage4_volume import estimate_volume_cm3
 
@@ -777,6 +795,7 @@ async def run_3dgs_pipeline_job(
                                 colmap_dir=colmap_dir,
                                 food_box_2d=gemini_pred.food_box_2d if gemini_pred is not None else None,
                                 plate_box_2d=gemini_pred.plate_box_2d if gemini_pred is not None else None,
+                                food_hints=s4_food_hints or None,
                                 ref_image_name=ref_s4_name,
                                 gsplat_npz_path=gsplat_splat_src,
                                 container_type=eff_container,
@@ -833,6 +852,8 @@ async def run_3dgs_pipeline_job(
                     )
                     splat_bin = vol_data.get("splat_bin")
                     splat_count = int(vol_data.get("splat_count") or 0)
+                    texture_b64 = vol_data.get("texture_b64")
+                    texture_bounds = vol_data.get("texture_bounds")
                     scale_file = colmap_dir / "scale.json"
                     if scale_file.exists():
                         scale_method = json.loads(scale_file.read_text(encoding="utf-8")).get("method", "uncalibrated")
@@ -944,6 +965,16 @@ async def run_3dgs_pipeline_job(
                 mesh=twin_mesh,
                 splat_bin=splat_bin,
                 splat_count=splat_count,
+                texture_b64=texture_b64,
+                texture_bounds=texture_bounds,
+            )
+            atwater = validate_atwater(
+                macros.calories_kcal,
+                macros.protein_g,
+                macros.carbs_g,
+                macros.fat_g,
+                macros.fiber_g,
+                raw_text=display_label,
             )
             estimate = NutritionEstimate(
                 food_label=display_label,
@@ -957,6 +988,7 @@ async def run_3dgs_pipeline_job(
                 notes=note,
                 digital_twin=digital_twin,
                 items=grounded_items,
+                atwater_warning=atwater.warning if not atwater.valid else None,
                 container_type=eff_container,
                 low_confidence_container=low_conf_container,
             )

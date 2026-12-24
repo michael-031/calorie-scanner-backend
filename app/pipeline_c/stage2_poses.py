@@ -275,22 +275,26 @@ def estimate_scale_from_2d_plate_box(
 def fuse_plate_and_depth_scale(
     plate_meta: Optional[dict],
     depth_meta: Optional[dict],
+    *,
+    home_plate_calibrated: bool = False,
 ) -> Optional[dict]:
-    """Inverse-variance fusion of Tier 2 plate-rim anchor (σ≈10%) and DAv2-Small depth (σ≈14%)."""
+    """Inverse-variance fusion of plate-rim anchor (σ≈4% home-plate / 10% preset) & metric depth AI."""
     if plate_meta and depth_meta and depth_meta.get("method") == "metric_depth_ai":
         s_plate = float(plate_meta["cm_per_colmap_unit"])
         s_depth = float(depth_meta["cm_per_colmap_unit"])
         if s_plate > 0 and s_depth > 0:
             ratio = s_depth / s_plate
             if 0.55 <= ratio <= 1.8:
-                # Inverse-variance weights: plate (1/0.10^2 = 100), depth (1/0.14^2 ≈ 51)
-                w_p, w_d = 100.0, 51.0
+                # Tighter plate weight when user provided an exact measured home-plate diameter
+                w_p = 400.0 if home_plate_calibrated else 100.0
+                w_d = 51.0
                 fused = math.exp((w_p * math.log(s_plate) + w_d * math.log(s_depth)) / (w_p + w_d))
                 return {
                     "method": "plate_depth_fusion",
                     "plate_diameter_cm": plate_meta.get("plate_diameter_cm"),
                     "plate_cm_per_unit": round(s_plate, 6),
                     "depth_cm_per_unit": round(s_depth, 6),
+                    "home_plate_calibrated": home_plate_calibrated,
                     "cm_per_colmap_unit": round(fused, 6),
                 }
             if ratio > 1.8:

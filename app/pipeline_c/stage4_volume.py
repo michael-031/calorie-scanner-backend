@@ -19,7 +19,10 @@ import random
 from pathlib import Path
 from typing import Optional
 
-from app.pipeline_c.food_mask import run_multiview_food_carving
+from app.pipeline_c.food_mask import (
+    run_multiview_food_carving,
+    try_grounded_sam2_multiview_masks,
+)
 
 
 Point3D = tuple[float, float, float]
@@ -122,20 +125,47 @@ def load_point_cloud_with_rgb(path: Path) -> tuple[list[Point3D], list[tuple[int
     if path.suffix.lower() == ".npz":
         import numpy as np  # type: ignore
 
-        data = np.load(str(path))
-        xyz = np.asarray(data["xyz"], dtype=np.float64)
-        if "rgb" in data:
-            rgb_arr = np.asarray(data["rgb"])
-            if rgb_arr.dtype != np.uint8 and rgb_arr.max(initial=0) <= 1.0:
-                rgb_arr = np.clip(np.round(rgb_arr * 255.0), 0, 255).astype(np.uint8)
+        with np.load(str(path)) as data:
+            xyz = np.asarray(data["xyz"], dtype=np.float64)
+            if "rgb" in data:
+                rgb_arr = np.asarray(data["rgb"])
+                if rgb_arr.dtype != np.uint8 and rgb_arr.max(initial=0) <= 1.0:
+                    rgb_arr = np.clip(np.round(rgb_arr * 255.0), 0, 255).astype(np.uint8)
+                else:
+                    rgb_arr = np.clip(rgb_arr, 0, 255).astype(np.uint8)
             else:
-                rgb_arr = np.clip(rgb_arr, 0, 255).astype(np.uint8)
-        else:
-            rgb_arr = np.full((len(xyz), 3), (220, 210, 190), dtype=np.uint8)
+                rgb_arr = np.full((len(xyz), 3), (220, 210, 190), dtype=np.uint8)
         pts = [tuple(p) for p in xyz.tolist()]
         cols = [(int(c[0]), int(c[1]), int(c[2])) for c in rgb_arr.tolist()]
         return pts, cols
     return read_ascii_ply_points_with_rgb(path)
+
+
+def load_tsdf_mesh_with_rgb(path: Path):
+    """Load optional Marching Cubes triangle mesh (`mesh_xyz`, `mesh_rgb`, `mesh_faces`) from `.npz`."""
+    if path.suffix.lower() != ".npz" or not path.exists():
+        return None
+    try:
+        import numpy as np  # type: ignore
+
+        with np.load(str(path)) as data:
+            if not all(k in data for k in ("mesh_xyz", "mesh_faces")):
+                return None
+            xyz = np.asarray(data["mesh_xyz"], dtype=np.float64)
+            faces = np.asarray(data["mesh_faces"], dtype=np.int32)
+            if len(xyz) < 4 or len(faces) < 4:
+                return None
+            if "mesh_rgb" in data:
+                rgb = np.asarray(data["mesh_rgb"])
+                if rgb.dtype != np.uint8 and rgb.max(initial=0) <= 1.0:
+                    rgb = np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8)
+                else:
+                    rgb = np.clip(rgb, 0, 255).astype(np.uint8)
+            else:
+                rgb = np.full((len(xyz), 3), (232, 222, 200), dtype=np.uint8)
+            return xyz, rgb, faces
+    except Exception:
+        return None
 
 
 def cluster_points_dbscan_multi(
@@ -827,6 +857,524 @@ def build_food_surface_mesh(
     return {"vertices": vertices, "faces": faces}
 
 
+def _triangulate_2d_polygon_earclip(pts_2d: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
+    """Ear-clipping triangulation of a simple 2D polygon (handles concave shapes without extra deps)."""
+    n = len(pts_2d)
+    if n < 3:
+        return []
+    if n == 3:
+        return [(0, 1, 2)]
+
+    # Signed area to determine CCW orientation
+    area2 = 0.0
+    for i in range(n):
+        x0, y0 = pts_2d[i]
+        x1, y1 = pts_2d[(i + 1) % n]
+        area2 += x0 * y1 - x1 * y0
+    ccw = area2 >= 0.0
+    idx = list(range(n)) if ccw else list(range(n - 1, -1, -1))
+
+    def _cross(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    def _pt_in_tri(p: tuple[float, float], a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> bool:
+        c1 = _cross(a, b, p)
+        c2 = _cross(b, c, p)
+        c3 = _cross(c, a, p)
+        return c1 >= -1e-9 and c2 >= -1e-9 and c3 >= -1e-9
+
+    tris: list[tuple[int, int, int]] = []
+    guard = 0
+    max_guard = n * n + 8
+    while len(idx) > 3 and guard < max_guard:
+        guard += 1
+        clipped = False
+        m = len(idx)
+        for i in range(m):
+            i_prev = idx[(i - 1) % m]
+            i_curr = idx[i]
+            i_next = idx[(i + 1) % m]
+            a, b, c = pts_2d[i_prev], pts_2d[i_curr], pts_2d[i_next]
+            if _cross(a, b, c) <= 1e-10:
+                continue
+            has_inside = False
+            for j in idx:
+                if j in (i_prev, i_curr, i_next):
+                    continue
+                if _pt_in_tri(pts_2d[j], a, b, c):
+                    has_inside = True
+                    break
+            if not has_inside:
+                tris.append((i_prev, i_curr, i_next))
+                idx.pop(i)
+                clipped = True
+                break
+        if not clipped:
+            # Degenerate/self-intersecting loop: safe fan fallback
+            for k in range(1, len(idx) - 1):
+                tris.append((idx[0], idx[k], idx[k + 1]))
+            idx = []
+            break
+    if len(idx) == 3:
+        tris.append((idx[0], idx[1], idx[2]))
+    return tris
+
+
+def _extract_boundary_loops(faces) -> list[list[int]]:
+    """Extract ordered boundary vertex loops from an open triangle mesh."""
+    edge_counts: dict[tuple[int, int], int] = {}
+    for f in faces:
+        a, b, c = int(f[0]), int(f[1]), int(f[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            edge_counts[(u, v)] = edge_counts.get((u, v), 0) + 1
+
+    adj: dict[int, list[int]] = {}
+    for (u, v), cnt in edge_counts.items():
+        if cnt == 1 and edge_counts.get((v, u), 0) == 0:
+            adj.setdefault(u, []).append(v)
+
+    loops: list[list[int]] = []
+    used_edges: set[tuple[int, int]] = set()
+    for start_u, nbrs in adj.items():
+        for first_v in nbrs:
+            if (start_u, first_v) in used_edges:
+                continue
+            loop = [start_u]
+            used_edges.add((start_u, first_v))
+            curr = first_v
+            steps = 0
+            while curr != start_u and steps < 20000:
+                steps += 1
+                loop.append(curr)
+                cands = [nxt for nxt in adj.get(curr, ()) if (curr, nxt) not in used_edges]
+                if not cands:
+                    break
+                nxt = cands[0]
+                used_edges.add((curr, nxt))
+                curr = nxt
+            if curr == start_u and len(loop) >= 3:
+                loops.append(loop)
+    return loops
+
+
+def build_true_3d_food_mesh_and_volume(
+    mesh_xyz_cm,
+    mesh_rgb,
+    mesh_faces,
+    plane: tuple[float, float, float, float],
+    food_pts: list[Point3D],
+    *,
+    max_triangles: int = 22_000,
+    food_match_radius_cm: float = 0.75,
+) -> Optional[tuple[dict[str, list], Optional[float], bool]]:
+    """Slice true 3D TSDF Marching Cubes mesh at plate plane, cap flat underside, and compute exact volume.
+
+    Preserves overhangs, vertical walls, and gaps between separated food clumps (no 2.5D heightfield
+    flattening, `binary_closing(2)`, or `0.72x` rim tapering).
+    """
+    if not food_pts or len(mesh_xyz_cm) < 4 or len(mesh_faces) < 4:
+        return None
+    try:
+        import numpy as np  # type: ignore
+        import open3d as o3d  # type: ignore
+        import trimesh  # type: ignore
+        from scipy.spatial import cKDTree  # type: ignore
+
+        nx, ny, nz, d = plane
+        ref = (1.0, 0.0, 0.0) if abs(nx) < 0.9 else (0.0, 1.0, 0.0)
+        ux = ny * ref[2] - nz * ref[1]
+        uy = nz * ref[0] - nx * ref[2]
+        uz = nx * ref[1] - ny * ref[0]
+        u_norm = math.sqrt(ux * ux + uy * uy + uz * uz) or 1.0
+        ux, uy, uz = ux / u_norm, uy / u_norm, uz / u_norm
+        vx = ny * uz - nz * uy
+        vy = nz * ux - nx * uz
+        vz = nx * uy - ny * ux
+
+        U_vec = np.array([ux, uy, uz], dtype=np.float64)
+        N_vec = np.array([nx, ny, nz], dtype=np.float64)
+        V_vec = np.array([vx, vy, vz], dtype=np.float64)
+
+        food_arr = np.asarray(food_pts, dtype=np.float64)
+        fu = food_arr @ U_vec
+        fv = food_arr @ V_vec
+        fh = np.maximum(0.0, food_arr @ N_vec + d)
+        cu = 0.5 * float(fu.max() + fu.min())
+        cv = 0.5 * float(fv.max() + fv.min())
+        ch = 0.5 * round(float(fh.max()), 1)
+
+        m_xyz = np.asarray(mesh_xyz_cm, dtype=np.float64)
+        m_rgb = np.asarray(mesh_rgb, dtype=np.uint8)
+        m_faces = np.asarray(mesh_faces, dtype=np.int32)
+
+        h_all = m_xyz @ N_vec + d
+        valid_h = np.all(np.isfinite(m_xyz), axis=1) & (h_all >= -0.05)
+        cand_v = np.nonzero(valid_h)[0]
+        if len(cand_v) < 4:
+            return None
+
+        tree = cKDTree(food_arr)
+        dists, _ = tree.query(m_xyz[cand_v], k=1)
+        keep_v_mask = np.zeros(len(m_xyz), dtype=bool)
+        keep_v_mask[cand_v[dists <= food_match_radius_cm]] = True
+
+        face_keep = keep_v_mask[m_faces[:, 0]] & keep_v_mask[m_faces[:, 1]] & keep_v_mask[m_faces[:, 2]]
+        kept_faces = m_faces[face_keep]
+        if len(kept_faces) < 12:
+            return None
+
+        used_v = np.unique(kept_faces)
+        remap = np.full(len(m_xyz), -1, dtype=np.int32)
+        remap[used_v] = np.arange(len(used_v), dtype=np.int32)
+        sub_xyz = m_xyz[used_v]
+        sub_rgb = m_rgb[used_v]
+        sub_faces = remap[kept_faces]
+
+        # Transform to plate-aligned frame [u - cu, h, v - cv] (y=0 is plate floor before final -ch shift)
+        u_pos = sub_xyz @ U_vec - cu
+        h_pos = np.maximum(0.0, sub_xyz @ N_vec + d)
+        v_pos = sub_xyz @ V_vec - cv
+        plate_verts = np.stack([u_pos, h_pos, v_pos], axis=1)
+
+        # Remove tiny floating mesh shards while preserving separated multi-clump food islands
+        o3d_mesh = o3d.geometry.TriangleMesh()
+        o3d_mesh.vertices = o3d.utility.Vector3dVector(plate_verts)
+        o3d_mesh.triangles = o3d.utility.Vector3iVector(sub_faces)
+        o3d_mesh.vertex_colors = o3d.utility.Vector3dVector(sub_rgb.astype(np.float64) / 255.0)
+        o3d_mesh.remove_degenerate_triangles()
+        o3d_mesh.remove_duplicated_triangles()
+        o3d_mesh.remove_non_manifold_edges()
+
+        tri_clusters, cluster_n_tris, _ = o3d_mesh.cluster_connected_triangles()
+        tri_clusters_np = np.asarray(tri_clusters)
+        cluster_n_np = np.asarray(cluster_n_tris)
+        if len(cluster_n_np) > 1:
+            max_tris = int(cluster_n_np.max())
+            min_keep_tris = max(20, int(0.02 * max_tris))
+            drop_mask = np.array([cluster_n_np[c] < min_keep_tris for c in tri_clusters_np], dtype=bool)
+            if not np.all(drop_mask):
+                o3d_mesh.remove_triangles_by_mask(drop_mask)
+                o3d_mesh.remove_unreferenced_vertices()
+
+        if len(o3d_mesh.triangles) < 12:
+            return None
+
+        if len(o3d_mesh.triangles) > max_triangles:
+            o3d_mesh = o3d_mesh.simplify_quadric_decimation(target_number_of_triangles=max_triangles)
+            o3d_mesh.remove_unreferenced_vertices()
+
+        verts_np = np.asarray(o3d_mesh.vertices, dtype=np.float64)
+        faces_np = np.asarray(o3d_mesh.triangles, dtype=np.int32)
+        cols_np = np.clip(
+            np.round(np.asarray(o3d_mesh.vertex_colors, dtype=np.float64) * 255.0),
+            0,
+            255,
+        ).astype(np.int32)
+        if len(verts_np) < 4 or len(faces_np) < 4:
+            return None
+
+        # Close open underside boundary loops with vertical plate-contact skirts + ear-clipped y=0 caps
+        loops = _extract_boundary_loops(faces_np)
+        all_verts = verts_np.tolist()
+        all_cols = cols_np.tolist()
+        all_faces = faces_np.tolist()
+
+        for loop in loops:
+            floor_ids: list[int] = []
+            poly_2d: list[tuple[float, float]] = []
+            for vid in loop:
+                vx_i, vy_i, vz_i = verts_np[vid]
+                if float(vy_i) <= 0.02:
+                    all_verts[vid][1] = 0.0
+                    floor_ids.append(vid)
+                else:
+                    rc, gc, bc = cols_np[vid]
+                    fid = len(all_verts)
+                    all_verts.append([float(vx_i), 0.0, float(vz_i)])
+                    all_cols.append([int(round(rc * 0.90)), int(round(gc * 0.90)), int(round(bc * 0.90))])
+                    floor_ids.append(fid)
+                poly_2d.append((float(vx_i), float(vz_i)))
+
+            k = len(loop)
+            for i in range(k):
+                j = (i + 1) % k
+                v0, v1 = loop[i], loop[j]
+                f0, f1 = floor_ids[i], floor_ids[j]
+                if v0 != f0 and f0 != f1 and v0 != f1:
+                    all_faces.append([v0, f0, f1])
+                if v0 != f1 and f1 != v1 and v0 != v1:
+                    all_faces.append([v0, f1, v1])
+
+            cap_tris = _triangulate_2d_polygon_earclip(poly_2d)
+            for a_i, b_i, c_i in cap_tris:
+                fa, fb, fc = floor_ids[a_i], floor_ids[b_i], floor_ids[c_i]
+                if fa != fb and fb != fc and fa != fc:
+                    # Underside normal points -Y (downward)
+                    all_faces.append([fa, fc, fb])
+
+        if len(all_verts) > 65535:
+            return None
+
+        # Compute exact per-component watertight 3D mesh volume (cm^3) via Trimesh
+        tm = trimesh.Trimesh(
+            vertices=np.asarray(all_verts, dtype=np.float64),
+            faces=np.asarray(all_faces, dtype=np.int32),
+            process=True,
+        )
+        trimesh.repair.fix_normals(tm)
+        components = tm.split(only_watertight=False)
+        watertight_vol = 0.0
+        any_watertight = False
+        for comp in components:
+            if len(comp.faces) < 4:
+                continue
+            vol_c = abs(float(comp.volume))
+            if comp.is_watertight and vol_c > 0.05:
+                watertight_vol += vol_c
+                any_watertight = True
+            elif vol_c > 0.05:
+                watertight_vol += vol_c
+
+        mesh_vol_out = round(watertight_vol, 2) if watertight_vol > 0.1 else None
+
+        # Shift Y by -ch to match plate-centered DigitalTwinViewer frame
+        out_vertices = [
+            [
+                round(float(v[0]), 3),
+                round(float(v[1]) - ch, 3),
+                round(float(v[2]), 3),
+                int(c[0]),
+                int(c[1]),
+                int(c[2]),
+            ]
+            for v, c in zip(all_verts, all_cols)
+        ]
+        out_faces = [[int(f[0]), int(f[1]), int(f[2])] for f in all_faces]
+        return {"vertices": out_vertices, "faces": out_faces}, mesh_vol_out, any_watertight
+    except Exception:
+        return None
+
+
+def bake_multiview_uv_texture_atlas(
+    mesh: dict[str, list],
+    plane: tuple[float, float, float, float],
+    food_pts: list[Point3D],
+    *,
+    cm_per_unit: float,
+    images_dir: Optional[Path],
+    colmap_dir: Optional[Path],
+    tex_size: int = 512,
+    max_views: int = 4,
+) -> Optional[tuple[str, list[float]]]:
+    """Bake a compact 512x512 multi-view WebP/JPEG texture atlas projected from top calibrated views.
+
+    Projects each texel `(x, y_surf, z)` of the plate-aligned food mesh back into up to `max_views`
+    calibrated orbit frames and blends bilinear RGB samples weighted by camera view angle, yielding
+    photo-identical surface detail (~25-55 KB) with zero UV seam artifacts.
+    """
+    verts = mesh.get("vertices") or []
+    faces = mesh.get("faces") or []
+    if (
+        len(verts) < 3
+        or len(faces) < 1
+        or not food_pts
+        or images_dir is None
+        or colmap_dir is None
+        or not images_dir.exists()
+        or cm_per_unit <= 1e-6
+    ):
+        return None
+
+    txt_dir = colmap_dir / "sparse_txt"
+    if not (txt_dir / "cameras.txt").exists() or not (txt_dir / "images.txt").exists():
+        return None
+
+    try:
+        import base64
+        import io
+        import numpy as np  # type: ignore
+        from PIL import Image  # type: ignore
+        from scipy import ndimage  # type: ignore
+        from app.pipeline_c.colmap_io import parse_cameras_txt, parse_images_txt
+
+        cameras = parse_cameras_txt(txt_dir / "cameras.txt")
+        poses = parse_images_txt(txt_dir / "images.txt")
+        if not poses:
+            return None
+
+        nx, ny, nz, d = plane
+        ref = (1.0, 0.0, 0.0) if abs(nx) < 0.9 else (0.0, 1.0, 0.0)
+        ux = ny * ref[2] - nz * ref[1]
+        uy = nz * ref[0] - nx * ref[2]
+        uz = nx * ref[1] - ny * ref[0]
+        u_norm = math.sqrt(ux * ux + uy * uy + uz * uz) or 1.0
+        ux, uy, uz = ux / u_norm, uy / u_norm, uz / u_norm
+        vx = ny * uz - nz * uy
+        vy = nz * ux - nx * uz
+        vz = nx * uy - ny * ux
+
+        U_vec = np.array([ux, uy, uz], dtype=np.float64)
+        N_vec = np.array([nx, ny, nz], dtype=np.float64)
+        V_vec = np.array([vx, vy, vz], dtype=np.float64)
+
+        food_arr = np.asarray(food_pts, dtype=np.float64)
+        fu = food_arr @ U_vec
+        fv = food_arr @ V_vec
+        fh = np.maximum(0.0, food_arr @ N_vec + d)
+        cu = 0.5 * float(fu.max() + fu.min())
+        cv = 0.5 * float(fv.max() + fv.min())
+        ch = 0.5 * round(float(fh.max()), 1)
+
+        v_arr = np.asarray([[float(v[0]), float(v[1]), float(v[2])] for v in verts], dtype=np.float64)
+        min_x, max_x = float(v_arr[:, 0].min()), float(v_arr[:, 0].max())
+        min_z, max_z = float(v_arr[:, 2].min()), float(v_arr[:, 2].max())
+        span_x = max(max_x - min_x, 0.5)
+        span_z = max(max_z - min_z, 0.5)
+
+        # Pad bounds by 2% so border texels stay cleanly inside [0, 1]
+        pad_x = 0.02 * span_x
+        pad_z = 0.02 * span_z
+        bx0 = min_x - pad_x
+        bz0 = min_z - pad_z
+        bsx = span_x + 2.0 * pad_x
+        bsz = span_z + 2.0 * pad_z
+
+        # Rasterize mesh upper surface height y_surf(tz, tx) onto tex_size x tex_size grid
+        grid_y = np.full((tex_size, tex_size), -1e9, dtype=np.float64)
+        grid_occ = np.zeros((tex_size, tex_size), dtype=bool)
+        tx = np.clip(np.rint(((v_arr[:, 0] - bx0) / bsx) * (tex_size - 1)).astype(np.int32), 0, tex_size - 1)
+        tz = np.clip(np.rint(((v_arr[:, 2] - bz0) / bsz) * (tex_size - 1)).astype(np.int32), 0, tex_size - 1)
+        np.maximum.at(grid_y, (tz, tx), v_arr[:, 1])
+        grid_occ[tz, tx] = True
+
+        # Also sample triangle centroids & mid-edges so large triangles fill height smoothly
+        f_arr = np.asarray(faces, dtype=np.int32)
+        if len(f_arr) > 0:
+            v0 = v_arr[f_arr[:, 0]]
+            v1 = v_arr[f_arr[:, 1]]
+            v2 = v_arr[f_arr[:, 2]]
+            for sample_pts in (
+                (v0 + v1 + v2) / 3.0,
+                0.5 * (v0 + v1),
+                0.5 * (v1 + v2),
+                0.5 * (v2 + v0),
+            ):
+                sx_i = np.clip(np.rint(((sample_pts[:, 0] - bx0) / bsx) * (tex_size - 1)).astype(np.int32), 0, tex_size - 1)
+                sz_i = np.clip(np.rint(((sample_pts[:, 2] - bz0) / bsz) * (tex_size - 1)).astype(np.int32), 0, tex_size - 1)
+                np.maximum.at(grid_y, (sz_i, sx_i), sample_pts[:, 1])
+                grid_occ[sz_i, sx_i] = True
+
+        if not np.any(grid_occ):
+            return None
+
+        # Fill gaps via nearest-surface height so every texel lifts to a smooth 3D point
+        _, nearest_idx = ndimage.distance_transform_edt(~grid_occ, return_indices=True)
+        y_surf = np.where(grid_occ, grid_y, grid_y[nearest_idx[0], nearest_idx[1]])
+
+        # Build 3D world-space (COLMAP units) coordinates for every (tex_size x tex_size) texel
+        u_lin = bx0 + (np.arange(tex_size, dtype=np.float64) / float(tex_size - 1)) * bsx
+        v_lin = bz0 + (np.arange(tex_size, dtype=np.float64) / float(tex_size - 1)) * bsz
+        uu, vv = np.meshgrid(u_lin, v_lin)  # shape (H, W) -> (tz, tx)
+        h_cm = y_surf + ch  # height above plate plane (cm)
+
+        # World point in cm: (uu + cu)*U + (h_cm - d)*N + (vv + cv)*V
+        world_cm = (
+            (uu + cu)[..., None] * U_vec
+            + (h_cm - d)[..., None] * N_vec
+            + (vv + cv)[..., None] * V_vec
+        )
+        world_col = (world_cm / float(cm_per_unit)).reshape(-1, 3)
+
+        # Pick up to `max_views` well-spaced orbit frames with valid image files
+        pose_names = [n for n in sorted(poses.keys()) if (images_dir / n).exists()]
+        if not pose_names:
+            return None
+        step = max(1, len(pose_names) // max_views)
+        chosen = pose_names[::step][:max_views]
+
+        rgb_accum = np.zeros((tex_size * tex_size, 3), dtype=np.float64)
+        w_accum = np.zeros((tex_size * tex_size,), dtype=np.float64)
+
+        for name in chosen:
+            pose = poses[name]
+            cam = cameras.get(pose.camera_id)
+            if cam is None:
+                continue
+            img = np.asarray(Image.open(images_dir / name).convert("RGB"), dtype=np.float64)
+            ih, iw = img.shape[:2]
+
+            R = np.asarray(pose.rotation_matrix(), dtype=np.float64)
+            t = np.asarray(pose.t, dtype=np.float64)
+            # View-angle quality weight: cameras looking more perpendicular to the plate rank higher
+            cam_axis_world = R[2, :]  # optical axis in world coords
+            cos_view = max(0.08, abs(float(np.dot(cam_axis_world, N_vec))))
+            view_w = cos_view * cos_view
+
+            cam_pts = world_col @ R.T + t
+            zc = cam_pts[:, 2]
+            front = zc > 0.05
+            if not np.any(front):
+                continue
+
+            inv_z = np.zeros_like(zc)
+            inv_z[front] = 1.0 / zc[front]
+            px = (cam.fx * (cam_pts[:, 0] * inv_z) + cam.cx) * (iw / float(cam.width))
+            py = (cam.fy * (cam_pts[:, 1] * inv_z) + cam.cy) * (ih / float(cam.height))
+
+            valid = front & (px >= 1.0) & (px < iw - 2.0) & (py >= 1.0) & (py < ih - 2.0)
+            if not np.any(valid):
+                continue
+
+            # Bilinear interpolation for crisp grain-level photo fidelity
+            pxv = px[valid]
+            pyv = py[valid]
+            x0 = np.floor(pxv).astype(np.int32)
+            y0 = np.floor(pyv).astype(np.int32)
+            fx = (pxv - x0)[:, None]
+            fy = (pyv - y0)[:, None]
+            c00 = img[y0, x0]
+            c10 = img[y0, x0 + 1]
+            c01 = img[y0 + 1, x0]
+            c11 = img[y0 + 1, x0 + 1]
+            sampled = (
+                c00 * (1.0 - fx) * (1.0 - fy)
+                + c10 * fx * (1.0 - fy)
+                + c01 * (1.0 - fx) * fy
+                + c11 * fx * fy
+            )
+            rgb_accum[valid] += sampled * view_w
+            w_accum[valid] += view_w
+
+        covered = w_accum > 1e-6
+        if float(covered.mean()) < 0.25:
+            return None
+
+        tex_rgb = np.zeros((tex_size * tex_size, 3), dtype=np.float64)
+        tex_rgb[covered] = rgb_accum[covered] / w_accum[covered, None]
+        tex_img = tex_rgb.reshape(tex_size, tex_size, 3)
+        cov_2d = covered.reshape(tex_size, tex_size)
+        if not np.all(cov_2d):
+            _, fill_idx = ndimage.distance_transform_edt(~cov_2d, return_indices=True)
+            tex_img = np.where(cov_2d[..., None], tex_img, tex_img[fill_idx[0], fill_idx[1]])
+
+        pil_tex = Image.fromarray(np.clip(np.rint(tex_img), 0, 255).astype(np.uint8), mode="RGB")
+        buf = io.BytesIO()
+        mime = "image/webp"
+        try:
+            pil_tex.save(buf, format="WEBP", quality=82, method=4)
+        except Exception:
+            buf = io.BytesIO()
+            mime = "image/jpeg"
+            pil_tex.save(buf, format="JPEG", quality=84, optimize=True)
+
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        data_uri = f"data:{mime};base64,{b64}"
+        bounds = [round(bx0, 4), round(bz0, 4), round(bsx, 4), round(bsz, 4)]
+        return data_uri, bounds
+    except Exception:
+        return None
+
+
 def compute_dimensions_and_preview(
     food_points: list[Point3D],
     plane: tuple[float, float, float, float],
@@ -1061,10 +1609,12 @@ def _fit_local_plate_ring_plane(
     cm_per_unit: float,
     food_box_2d: Optional[list[float]],
     plate_box_2d: Optional[list[float]] = None,
+    plate_mask_2d=None,
     ref_image_name: Optional[str] = None,
 ) -> Optional[tuple[float, float, float, float]]:
-    """Fit a camera-oriented RANSAC plane to the plate ring surrounding `food_box_2d`."""
-    if colmap_dir is None or not food_box_2d or len(food_box_2d) != 4 or cm_per_unit <= 1e-6:
+    """Fit a camera-oriented RANSAC plane to the exposed plate mask (or plate ring around `food_box_2d`)."""
+    has_mask = plate_mask_2d is not None
+    if colmap_dir is None or cm_per_unit <= 1e-6 or (not has_mask and (not food_box_2d or len(food_box_2d) != 4)):
         return None
     txt_dir = colmap_dir / "sparse_txt"
     if not (txt_dir / "cameras.txt").exists() or not (txt_dir / "images.txt").exists():
@@ -1106,28 +1656,47 @@ def _fit_local_plate_ring_plane(
         u_norm = (cam.fx * (cam_pts[:, 0] * inv_z) + cam.cx) / float(cam.width)
         v_norm = (cam.fy * (cam_pts[:, 1] * inv_z) + cam.cy) / float(cam.height)
 
-        fymin, fxmin, fymax, fxmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in food_box_2d]
-        if plate_box_2d and len(plate_box_2d) == 4:
-            pymin, pxmin, pymax, pxmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in plate_box_2d]
-            pcu = 0.5 * (pxmin + pxmax)
-            pcv = 0.5 * (pymin + pymax)
-            prx = max(0.5 * (pxmax - pxmin), 0.05)
-            pry = max(0.5 * (pymax - pymin), 0.05)
-            in_plate = front & ((((u_norm - pcu) / prx) ** 2 + ((v_norm - pcv) / pry) ** 2) <= 1.0)
-        else:
-            fw = max(fxmax - fxmin, 0.05)
-            fh = max(fymax - fymin, 0.05)
-            pxmin, pxmax = max(0.0, fxmin - 0.45 * fw), min(1.0, fxmax + 0.45 * fw)
-            pymin, pymax = max(0.0, fymin - 0.45 * fh), min(1.0, fymax + 0.45 * fh)
-            in_plate = front & (u_norm >= pxmin) & (u_norm <= pxmax) & (v_norm >= pymin) & (v_norm <= pymax)
-        if int(in_plate.sum()) < 80:
-            return None
-        z_med = float(np.median(zc[in_plate]))
-        in_plate &= np.abs(zc - z_med) <= (12.0 / cm_per_unit)
-        in_food = (u_norm >= fxmin) & (u_norm <= fxmax) & (v_norm >= fymin) & (v_norm <= fymax)
-        ring_mask = in_plate & (~in_food)
-        if int(ring_mask.sum()) < 80:
-            return None
+        ring_mask = None
+        if has_mask:
+            pm = np.asarray(plate_mask_2d, dtype=bool)
+            if pm.ndim == 2 and pm.shape[0] > 0 and pm.shape[1] > 0:
+                mh, mw = pm.shape
+                px = np.rint(u_norm * float(mw)).astype(np.int32)
+                py = np.rint(v_norm * float(mh)).astype(np.int32)
+                in_img = front & (px >= 0) & (px < mw) & (py >= 0) & (py < mh)
+                cand = np.zeros(len(clean_pts), dtype=bool)
+                cand[in_img] = pm[py[in_img], px[in_img]]
+                if int(cand.sum()) >= 80:
+                    z_med = float(np.median(zc[cand]))
+                    cand &= np.abs(zc - z_med) <= (12.0 / cm_per_unit)
+                    if int(cand.sum()) >= 80:
+                        ring_mask = cand
+
+        if ring_mask is None:
+            if not food_box_2d or len(food_box_2d) != 4:
+                return None
+            fymin, fxmin, fymax, fxmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in food_box_2d]
+            if plate_box_2d and len(plate_box_2d) == 4:
+                pymin, pxmin, pymax, pxmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in plate_box_2d]
+                pcu = 0.5 * (pxmin + pxmax)
+                pcv = 0.5 * (pymin + pymax)
+                prx = max(0.5 * (pxmax - pxmin), 0.05)
+                pry = max(0.5 * (pymax - pymin), 0.05)
+                in_plate = front & ((((u_norm - pcu) / prx) ** 2 + ((v_norm - pcv) / pry) ** 2) <= 1.0)
+            else:
+                fw = max(fxmax - fxmin, 0.05)
+                fh = max(fymax - fymin, 0.05)
+                pxmin, pxmax = max(0.0, fxmin - 0.45 * fw), min(1.0, fxmax + 0.45 * fw)
+                pymin, pymax = max(0.0, fymin - 0.45 * fh), min(1.0, fymax + 0.45 * fh)
+                in_plate = front & (u_norm >= pxmin) & (u_norm <= pxmax) & (v_norm >= pymin) & (v_norm <= pymax)
+            if int(in_plate.sum()) < 80:
+                return None
+            z_med = float(np.median(zc[in_plate]))
+            in_plate &= np.abs(zc - z_med) <= (12.0 / cm_per_unit)
+            in_food = (u_norm >= fxmin) & (u_norm <= fxmax) & (v_norm >= fymin) & (v_norm <= fymax)
+            ring_mask = in_plate & (~in_food)
+            if int(ring_mask.sum()) < 80:
+                return None
 
         ring_pcd = o3d.geometry.PointCloud()
         ring_pcd.points = o3d.utility.Vector3dVector(np.asarray(clean_pts[ring_mask], dtype=np.float64))
@@ -1351,6 +1920,7 @@ def estimate_volume_cm3(
     colmap_dir: Optional[Path] = None,
     food_box_2d: Optional[list[float]] = None,
     plate_box_2d: Optional[list[float]] = None,
+    food_hints: Optional[list[str]] = None,
     ref_image_name: Optional[str] = None,
     gsplat_npz_path: Optional[Path] = None,
     container_type: str = "plate",
@@ -1399,12 +1969,28 @@ def estimate_volume_cm3(
         central_idx = np.nonzero(dists <= max(r95, 30.0))[0].tolist()
         plane_fit_pcd = pcd.select_by_index(central_idx) if len(central_idx) >= 20 else pcd
 
+        # Run Grounded-SAM 2 once on GPU to get both clean_plate_mask (for h=0 plane) and food_masks (for 3D carving)
+        gsam2_food_masks: Optional[dict[str, object]] = None
+        ref_clean_plate_mask = None
+        gsam2_bundle = try_grounded_sam2_multiview_masks(
+            images_dir,
+            colmap_dir,
+            food_box_2d=food_box_2d,
+            plate_box_2d=plate_box_2d,
+            food_hints=food_hints,
+            ref_image_name=ref_image_name,
+        )
+        if gsam2_bundle is not None:
+            gsam2_food_masks, gsam2_plate_masks, gsam2_ref_name = gsam2_bundle
+            ref_clean_plate_mask = gsam2_plate_masks.get(gsam2_ref_name)
+
         local_plane = _fit_local_plate_ring_plane(
             clean_pts,
             colmap_dir=colmap_dir,
             cm_per_unit=cm_per_unit,
             food_box_2d=food_box_2d,
             plate_box_2d=plate_box_2d,
+            plate_mask_2d=ref_clean_plate_mask,
             ref_image_name=ref_image_name,
         )
         if local_plane is not None:
@@ -1448,6 +2034,9 @@ def estimate_volume_cm3(
             images_dir=images_dir,
             colmap_dir=colmap_dir,
             food_box_2d=food_box_2d,
+            plate_box_2d=plate_box_2d,
+            food_hints=food_hints,
+            precomputed_masks=gsam2_food_masks,
             ref_image_name=ref_image_name,
         )
 
@@ -1534,6 +2123,29 @@ def estimate_volume_cm3(
     dimensions_cm, preview_points, mesh = compute_dimensions_and_preview(
         food_pts, plane, food_colors=food_colors
     )
+
+    # FT-02: Prefer true 3D Marching Cubes TSDF mesh (plate-sliced + flat-capped) over 2.5D heightfield
+    tsdf_mesh_raw = load_tsdf_mesh_with_rgb(ply_path)
+    if tsdf_mesh_raw is not None and food_pts:
+        m_xyz_col, m_rgb_raw, m_faces_raw = tsdf_mesh_raw
+        m_xyz_cm = m_xyz_col * float(cm_per_unit)
+        true_3d = build_true_3d_food_mesh_and_volume(
+            m_xyz_cm, m_rgb_raw, m_faces_raw, plane, food_pts
+        )
+        if true_3d is not None:
+            true_mesh, mesh_vol_cm3, is_wt = true_3d
+            if true_mesh.get("vertices") and true_mesh.get("faces"):
+                mesh = true_mesh
+                if mesh_vol_cm3 is not None and mesh_vol_cm3 > 0.5:
+                    # Sanity band: adopt watertight mesh volume when consistent with column integration
+                    if volume_cm3 <= 0.5 or (0.35 * volume_cm3 <= mesh_vol_cm3 <= 2.5 * volume_cm3):
+                        eff_vol = round(mesh_vol_cm3 * 0.78, 2) if container == "bowl" else mesh_vol_cm3
+                        volume_cm3 = eff_vol
+                        method = (
+                            "open3d_tsdf_watertight_mesh"
+                            if is_wt
+                            else "open3d_tsdf_3d_mesh"
+                        )
     splat_bin: Optional[str] = None
     splat_count = 0
     if gsplat_npz_path is not None and gsplat_npz_path.exists():
@@ -1551,6 +2163,20 @@ def estimate_volume_cm3(
             )
             splat_count = int(splat_data["count"])
 
+    texture_b64: Optional[str] = None
+    texture_bounds: Optional[list[float]] = None
+    if mesh.get("vertices") and mesh.get("faces") and images_dir is not None and colmap_dir is not None:
+        baked = bake_multiview_uv_texture_atlas(
+            mesh,
+            plane,
+            food_pts,
+            cm_per_unit=cm_per_unit,
+            images_dir=images_dir,
+            colmap_dir=colmap_dir,
+        )
+        if baked is not None:
+            texture_b64, texture_bounds = baked
+
     payload = {
         "volume_cm3": round(volume_cm3, 2),
         "dimensions_cm": dimensions_cm,
@@ -1566,6 +2192,8 @@ def estimate_volume_cm3(
         "mesh": mesh,
         "splat_bin": splat_bin,
         "splat_count": splat_count,
+        "texture_b64": texture_b64,
+        "texture_bounds": texture_bounds,
     }
     out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return payload

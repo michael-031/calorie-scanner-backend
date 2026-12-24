@@ -116,7 +116,7 @@ def encode_twin_splat_bin(xyz, scales, quats, rgba) -> str:
         Header (36 bytes, little-endian):
             min_x, min_y, min_z, sx, sy, sz, log_s_min, log_s_span : 8 x float32
             n_splats                                               : uint32
-        Per splat (18 bytes):
+        Per splat (17 bytes):
             qx, qy, qz      : 3 x uint16 (position in bbox)
             ls0, ls1, ls2   : 3 x uint8  (log(scale_cm) quantized)
             rw, rx, ry, rz  : 4 x int8   (unit quaternion wxyz in -127..127)

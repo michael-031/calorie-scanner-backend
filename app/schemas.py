@@ -63,6 +63,9 @@ class DigitalTwinPreview(BaseModel):
     # Compressed anisotropic 3DGS splats (`<8fI` header + `<3H3B4b4B` per splat, zlib+base64)
     splat_bin: Optional[str] = None
     splat_count: int = 0
+    # Baked multi-view 512x512 WebP/JPEG UV texture atlas (data URI) + [min_x, min_z, span_x, span_z]
+    texture_b64: Optional[str] = None
+    texture_bounds: Optional[list[float]] = None
 
 
 class FoodItemEstimate(BaseModel):

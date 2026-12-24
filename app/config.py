@@ -57,6 +57,12 @@ class Settings(BaseSettings):
     enable_cloud_sam: bool = False
     min_free_ram_gb: float = 2.5
 
+    # FT-04 / FT-06 / FT-07: Commercial-safe Apache-2.0 model backbones & fine-tuned checkpoints
+    depth_model_backend: str = "auto"  # auto | da3_base | da3_metric_large | dav2_small
+    depth_checkpoint_path: str = ""  # Optional fine-tuned close-range tabletop depth checkpoint
+    sam2_lora_checkpoint_path: str = ""  # Optional fine-tuned SAM 2.1 mask decoder LoRA checkpoint
+    default_home_plate_cm: float = 0.0  # Optional saved user home-plate diameter (cm) for zero-card scale
+
     # External APIs (Fast Mode AI + Nutrition)
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"

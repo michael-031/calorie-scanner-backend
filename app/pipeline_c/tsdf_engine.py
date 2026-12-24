@@ -15,6 +15,8 @@ import argparse
 import json
 from pathlib import Path
 
+from typing import Optional
+
 from app.pipeline_c.colmap_io import parse_cameras_txt, parse_images_txt
 from app.pipeline_c.stage3_gsplat import load_sparse_points_txt
 from app.pipeline_c.metric_depth import (
@@ -66,8 +68,8 @@ def _backproject_rgbd_to_world(
     return pts_world, cols
 
 
-def _filter_depth_edges(depth_m, rel_grad_thresh: float = 0.04):
-    """Zero out flying depth-edge pixels (which cause vertical stalactites) and smooth micro-noise."""
+def _filter_depth_edges(depth_m, rel_grad_thresh: float = 0.06):
+    """Zero out flying depth-edge pixels while preserving crisp food sidewalls."""
     import numpy as np  # type: ignore
 
     d = np.asarray(depth_m, dtype=np.float32).copy()
@@ -76,7 +78,6 @@ def _filter_depth_edges(depth_m, rel_grad_thresh: float = 0.04):
         import cv2  # type: ignore
 
         d = cv2.medianBlur(d, 3)
-        d = cv2.bilateralFilter(d, 5, 0.04, 5.0)
     except Exception:
         pass
 
@@ -88,6 +89,93 @@ def _filter_depth_edges(depth_m, rel_grad_thresh: float = 0.04):
     edge_mask = (d > 0.0) & (grad > (rel_grad_thresh * np.maximum(d, 0.05)))
     d[edge_mask] = 0.0
     return d
+
+
+def compute_food_centered_tsdf_roi(
+    pts_m_sparse,
+    cameras: dict,
+    poses: dict,
+    selected_names: list[str],
+    z_med_m: float,
+    m_per_unit: float,
+    *,
+    food_box_2d: Optional[list[float]] = None,
+    plate_box_2d: Optional[list[float]] = None,
+    ref_image_name: Optional[str] = None,
+    resolution: int = 256,
+) -> tuple[object, float, float, float]:
+    """Compute a tight ~28-38 cm food-centered TSDF cube (~1.1-1.5 mm voxels, ~5 mm trunc)."""
+    import numpy as np  # type: ignore
+
+    if ref_image_name and ref_image_name in poses:
+        ref_name = ref_image_name
+    elif selected_names:
+        ref_name = selected_names[len(selected_names) // 2]
+    else:
+        ref_name = sorted(poses.keys())[len(poses) // 2]
+
+    roi_box = food_box_2d if (food_box_2d and len(food_box_2d) == 4) else plate_box_2d
+    center_m = None
+    box_len = None
+
+    if roi_box is not None and ref_name in poses:
+        ref_pose = poses[ref_name]
+        ref_cam = cameras.get(ref_pose.camera_id)
+        if ref_cam is not None:
+            ymin, xmin, ymax, xmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in roi_box]
+            bw = max(xmax - xmin, 0.05)
+            bh = max(ymax - ymin, 0.05)
+            # Pad by +25% so the surrounding plate ring stays inside the high-res TSDF cube
+            u0, u1 = max(0.0, xmin - 0.25 * bw), min(1.0, xmax + 0.25 * bw)
+            v0, v1 = max(0.0, ymin - 0.25 * bh), min(1.0, ymax + 0.25 * bh)
+
+            R_ref = np.asarray(ref_pose.rotation_matrix(), dtype=np.float64)
+            t_ref = np.asarray(ref_pose.t, dtype=np.float64) * m_per_unit
+
+            if pts_m_sparse is not None and len(pts_m_sparse) > 0:
+                cam_pts = pts_m_sparse @ R_ref.T + t_ref
+                zc = cam_pts[:, 2]
+                front = zc > 0.05
+                if np.any(front):
+                    inv_z = np.zeros_like(zc)
+                    inv_z[front] = 1.0 / zc[front]
+                    un = (ref_cam.fx * (cam_pts[:, 0] * inv_z) + ref_cam.cx) / float(ref_cam.width)
+                    vn = (ref_cam.fy * (cam_pts[:, 1] * inv_z) + ref_cam.cy) / float(ref_cam.height)
+                    in_roi = front & (un >= u0) & (un <= u1) & (vn >= v0) & (vn <= v1)
+                    if int(in_roi.sum()) >= 12:
+                        roi_pts = pts_m_sparse[in_roi]
+                        center_m = np.median(roi_pts, axis=0)
+                        roi_dists = np.linalg.norm(roi_pts - center_m, axis=1)
+                        box_len = float(np.clip(np.percentile(roi_dists, 90) * 2.5, 0.28, 0.40))
+
+            if center_m is None:
+                # Ray-cast through the center of `roi_box` at median foreground depth
+                uc = 0.5 * (xmin + xmax) * float(ref_cam.width)
+                vc = 0.5 * (ymin + ymax) * float(ref_cam.height)
+                xc = (uc - ref_cam.cx) / max(ref_cam.fx, 1e-6) * z_med_m
+                yc = (vc - ref_cam.cy) / max(ref_cam.fy, 1e-6) * z_med_m
+                cam_pt = np.array([xc, yc, z_med_m], dtype=np.float64)
+                center_m = (cam_pt - t_ref) @ R_ref
+                box_len = 0.34
+
+    if center_m is None:
+        if pts_m_sparse is not None and len(pts_m_sparse) > 0:
+            center_m = np.median(pts_m_sparse, axis=0)
+            dists = np.linalg.norm(pts_m_sparse - center_m, axis=1)
+            box_len = float(np.clip(np.percentile(dists, 85) * 2.2, 0.32, 0.90))
+        else:
+            mid_pose = poses[ref_name]
+            R_mid = np.asarray(mid_pose.rotation_matrix(), dtype=np.float64)
+            t_mid = np.asarray(mid_pose.t, dtype=np.float64) * m_per_unit
+            cam_pt = np.array([0.0, 0.0, z_med_m], dtype=np.float64)
+            center_m = (cam_pt - t_mid) @ R_mid
+            box_len = float(np.clip(z_med_m * 1.1, 0.32, 0.90))
+
+    assert box_len is not None
+    eff_voxel_m = box_len / float(resolution)
+    # 4.5x voxel (~5-6 mm on a 30 cm food cube) prevents bridging gaps between separated clumps
+    eff_sdf_trunc_m = max(eff_voxel_m * 4.5, 0.005)
+    return center_m, box_len, eff_voxel_m, eff_sdf_trunc_m
 
 
 def _fit_robust_affine_depth(d_pred_list: list[float], z_true_list: list[float]) -> tuple[float, float]:
@@ -129,6 +217,9 @@ def run_tsdf_reconstruction(
     voxel_length_m: float = 0.004,
     sdf_trunc_m: float = 0.025,
     max_points: int = 150_000,
+    food_box_2d: Optional[list[float]] = None,
+    plate_box_2d: Optional[list[float]] = None,
+    ref_image_name: Optional[str] = None,
 ) -> Path:
     """Fuse Apache-2.0 metric depth maps across calibrated poses into a binary `.npz` cloud."""
     import numpy as np  # type: ignore
@@ -211,28 +302,28 @@ def run_tsdf_reconstruction(
         ]
         z_med_m = max(0.15, float(np.median(sample_meds))) if sample_meds else 0.45
 
-    # Open3D 0.20 ScalableTSDFVolume returns 0 points on depth-aligned indoor scenes;
-    # use UniformTSDFVolume centered on foreground sparse points (or middle pose ray).
+    # Food-centered high-resolution UniformTSDFVolume(256) (~1.1-1.5 mm voxels, ~5 mm trunc)
     pts_xyz_sparse: list[list[float]] = []
     if points3d_path.exists():
         pts_xyz_sparse, _ = load_sparse_points_txt(points3d_path)
-    if pts_xyz_sparse:
-        pts_m_sparse = np.asarray(pts_xyz_sparse, dtype=np.float64) * m_per_unit
-        center_m = np.median(pts_m_sparse, axis=0)
-        dists = np.linalg.norm(pts_m_sparse - center_m, axis=1)
-        box_len = float(np.clip(np.percentile(dists, 85) * 2.6, 0.5, 1.8))
-    else:
-        mid_name = selected_names[len(selected_names) // 2]
-        mid_pose = poses[mid_name]
-        R_mid = np.asarray(mid_pose.rotation_matrix(), dtype=np.float64)
-        t_mid = np.asarray(mid_pose.t, dtype=np.float64) * m_per_unit
-        cam_pt = np.array([0.0, 0.0, z_med_m], dtype=np.float64)
-        center_m = (cam_pt - t_mid) @ R_mid
-        box_len = float(np.clip(z_med_m * 1.4, 0.5, 1.8))
-
+    pts_m_sparse = (
+        np.asarray(pts_xyz_sparse, dtype=np.float64) * m_per_unit
+        if pts_xyz_sparse
+        else None
+    )
     resolution = 256
-    eff_voxel_m = box_len / float(resolution)
-    eff_sdf_trunc_m = max(eff_voxel_m * 5.0, 0.025)
+    center_m, box_len, eff_voxel_m, eff_sdf_trunc_m = compute_food_centered_tsdf_roi(
+        pts_m_sparse,
+        cameras,
+        poses,
+        selected_names,
+        z_med_m,
+        m_per_unit,
+        food_box_2d=food_box_2d,
+        plate_box_2d=plate_box_2d,
+        ref_image_name=ref_image_name,
+        resolution=resolution,
+    )
     eff_depth_trunc_m = max(2.5, z_med_m * 4.5)
     origin_m = (center_m - (box_len / 2.0)).tolist()
 
@@ -270,7 +361,7 @@ def run_tsdf_reconstruction(
             np.maximum(0.05, fa * depth_np + fb),
             0.0,
         ).astype(np.float32)
-        depth_clean = _filter_depth_edges(depth_aligned, rel_grad_thresh=0.04)
+        depth_clean = _filter_depth_edges(depth_aligned, rel_grad_thresh=0.06)
 
         rgb_np = np.ascontiguousarray(
             np.asarray(Image.open(images_dir / name).convert("RGB").resize((w, h)), dtype=np.uint8)
@@ -306,6 +397,34 @@ def run_tsdf_reconstruction(
     cols = np.clip(np.round(np.asarray(pcd.colors, dtype=np.float64) * 255.0), 0, 255).astype(np.uint8)
     tsdf_points = int(len(pts_m))
     fallback_used: str | None = None
+
+    # Extract true 3D Marching Cubes surface mesh directly from the TSDF volume (FT-02)
+    mesh_verts_colmap = None
+    mesh_cols = None
+    mesh_faces = None
+    if tsdf_points >= 500:
+        try:
+            tri_mesh = volume.extract_triangle_mesh()
+            if len(tri_mesh.triangles) > 80_000:
+                tri_mesh = tri_mesh.simplify_quadric_decimation(target_number_of_triangles=80_000)
+            mv = np.asarray(tri_mesh.vertices, dtype=np.float64)
+            mf = np.asarray(tri_mesh.triangles, dtype=np.int32)
+            if len(mv) >= 4 and len(mf) >= 4:
+                if tri_mesh.has_vertex_colors():
+                    mc = np.clip(
+                        np.round(np.asarray(tri_mesh.vertex_colors, dtype=np.float64) * 255.0),
+                        0,
+                        255,
+                    ).astype(np.uint8)
+                else:
+                    mc = np.full((len(mv), 3), (230, 222, 205), dtype=np.uint8)
+                mesh_verts_colmap = (mv / max(m_per_unit, 1e-6)).astype(np.float32)
+                mesh_cols = mc
+                mesh_faces = mf
+        except Exception:
+            mesh_verts_colmap = None
+            mesh_cols = None
+            mesh_faces = None
 
     if tsdf_points < 500:
         bp_pts_list = []
@@ -346,7 +465,12 @@ def run_tsdf_reconstruction(
     # Convert back to COLMAP-scaled coordinates so Stage 4's `scale_json` contract stays uniform
     pts_colmap = (pts_m / max(m_per_unit, 1e-6)).astype(np.float32)
     out_npz.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(str(out_npz), xyz=pts_colmap, rgb=cols)
+    save_kwargs: dict[str, object] = {"xyz": pts_colmap, "rgb": cols}
+    if mesh_verts_colmap is not None and mesh_cols is not None and mesh_faces is not None:
+        save_kwargs["mesh_xyz"] = mesh_verts_colmap
+        save_kwargs["mesh_rgb"] = mesh_cols
+        save_kwargs["mesh_faces"] = mesh_faces
+    np.savez_compressed(str(out_npz), **save_kwargs)
     meta = {
         "engine": "tsdf_dav2_small",
         "license": "Apache-2.0",
@@ -355,9 +479,11 @@ def run_tsdf_reconstruction(
         "z_med_m": round(z_med_m, 4),
         "global_depth_scale": round(global_depth_scale, 4),
         "global_depth_shift_m": round(global_depth_shift_m, 4),
+        "box_len_m": round(box_len, 4),
         "eff_voxel_m": round(eff_voxel_m, 5),
         "eff_sdf_trunc_m": round(eff_sdf_trunc_m, 5),
         "tsdf_points": tsdf_points,
+        "tsdf_mesh_faces": int(len(mesh_faces)) if mesh_faces is not None else 0,
         "points_exported": int(len(pts_colmap)),
         "fallback": fallback_used,
     }

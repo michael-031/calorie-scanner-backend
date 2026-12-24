@@ -17,22 +17,27 @@ import threading
 from pathlib import Path
 from typing import Callable, Optional
 
+from app.config import settings
 from app.pipeline_c.colmap_io import CameraIntrinsics, CameraPose
 
 # Hypersim indoor metric depth training canonical focal ratio (~60 deg horizontal FOV)
 HYPERSIM_CANONICAL_FOCAL_RATIO = 0.866
 DEFAULT_TABLETOP_CAMERA_DIST_CM = 32.0
 METRIC_DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf"  # Apache-2.0
+DA3_BASE_MODEL_ID = "depth-anything/DA3-BASE"                                     # Apache-2.0 (multi-view)
+DA3_METRIC_LARGE_MODEL_ID = "depth-anything/DA3METRIC-LARGE"                      # Apache-2.0 (metric)
 
 _MODEL_LOCK = threading.Lock()
 _DEPTH_MODEL_CACHE: Optional[tuple[object, object, str]] = None
+_DA3_MODEL_CACHE: Optional[tuple[object, str, str]] = None
 
 
 def evict_depth_model() -> None:
-    """Release cached Depth-Anything-V2-Small model from RAM/VRAM."""
-    global _DEPTH_MODEL_CACHE
+    """Release cached Depth-Anything-V2 / Depth-Anything-3 models from RAM/VRAM."""
+    global _DEPTH_MODEL_CACHE, _DA3_MODEL_CACHE
     with _MODEL_LOCK:
         _DEPTH_MODEL_CACHE = None
+        _DA3_MODEL_CACHE = None
     gc.collect()
     try:
         import torch  # type: ignore
@@ -41,6 +46,26 @@ def evict_depth_model() -> None:
             torch.cuda.empty_cache()
     except Exception:
         pass
+
+
+def _get_or_load_da3_model(variant: str = "da3_base"):
+    """Load Apache-2.0 Depth Anything 3 (`DA3-BASE` or `DA3METRIC-LARGE`) if installed on GPU."""
+    global _DA3_MODEL_CACHE
+    model_id = DA3_METRIC_LARGE_MODEL_ID if variant == "da3_metric_large" else DA3_BASE_MODEL_ID
+    if _DA3_MODEL_CACHE is not None and _DA3_MODEL_CACHE[2] == model_id:
+        return _DA3_MODEL_CACHE
+    with _MODEL_LOCK:
+        if _DA3_MODEL_CACHE is not None and _DA3_MODEL_CACHE[2] == model_id:
+            return _DA3_MODEL_CACHE
+        import torch  # type: ignore
+        from depth_anything_3.api import DepthAnything3  # type: ignore
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        ckpt_src = settings.depth_checkpoint_path.strip() if settings.depth_checkpoint_path else model_id
+        model = DepthAnything3.from_pretrained(ckpt_src).to(device=device)
+        model.eval()
+        _DA3_MODEL_CACHE = (model, device, model_id)
+        return _DA3_MODEL_CACHE
 
 
 def _get_or_load_depth_model():
@@ -54,8 +79,13 @@ def _get_or_load_depth_model():
         from transformers import AutoImageProcessor, AutoModelForDepthEstimation  # type: ignore
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
+        ckpt_src = (
+            settings.depth_checkpoint_path.strip()
+            if (settings.depth_checkpoint_path and Path(settings.depth_checkpoint_path).exists())
+            else METRIC_DEPTH_MODEL_ID
+        )
         processor = AutoImageProcessor.from_pretrained(METRIC_DEPTH_MODEL_ID)
-        model = AutoModelForDepthEstimation.from_pretrained(METRIC_DEPTH_MODEL_ID).to(device)
+        model = AutoModelForDepthEstimation.from_pretrained(ckpt_src).to(device)
         model.eval()
         _DEPTH_MODEL_CACHE = (processor, model, device)
         return _DEPTH_MODEL_CACHE
@@ -160,16 +190,71 @@ def align_colmap_to_metric_depth_maps(
     }
 
 
+def _try_predict_depth_maps_da3(
+    images_dir: Path,
+    image_names: list[str],
+    variant: str = "da3_base",
+) -> Optional[dict[str, tuple[object, int, int]]]:
+    """Run Apache-2.0 Depth Anything 3 jointly across all keyframes for cross-view consistent depth."""
+    try:
+        import numpy as np  # type: ignore
+        from PIL import Image  # type: ignore
+        import torch  # type: ignore
+
+        if not torch.cuda.is_available():
+            return None
+        model, _device, _mid = _get_or_load_da3_model(variant)
+        valid_paths: list[tuple[str, str, int, int]] = []
+        for name in image_names:
+            p = images_dir / name
+            if not p.exists():
+                continue
+            with Image.open(p) as im:
+                w, h = im.size
+            valid_paths.append((name, str(p), w, h))
+        if not valid_paths:
+            return None
+
+        with torch.inference_mode():
+            pred = model.inference([item[1] for item in valid_paths])
+        depths = pred.depth  # (N, H_d, W_d)
+        if hasattr(depths, "detach"):
+            depths = depths.detach().float().cpu().numpy()
+        depths = np.asarray(depths, dtype=np.float32)
+
+        out: dict[str, tuple[object, int, int]] = {}
+        for idx, (name, _p, w, h) in enumerate(valid_paths):
+            d_raw = depths[idx]
+            if d_raw.shape != (h, w):
+                d_t = torch.from_numpy(d_raw)[None, None, :, :]
+                d_res = torch.nn.functional.interpolate(
+                    d_t, size=(h, w), mode="bicubic", align_corners=False
+                )[0, 0].numpy().astype(np.float32)
+            else:
+                d_res = d_raw
+            out[name] = (d_res, w, h)
+        return out
+    except Exception:
+        return None
+
+
 def predict_depth_maps_meters(
     images_dir: Path,
     image_names: list[str],
     *,
     batch_size: int = 8,
 ) -> dict[str, tuple[object, int, int]]:
-    """Run cached Apache-2.0 Depth-Anything-V2-Metric-Indoor-Small in batched FP16 on CUDA (SPD-04)."""
+    """Run Apache-2.0 multi-view DA3 (when available on GPU) or cached DAv2-Metric-Indoor-Small."""
     import numpy as np  # type: ignore
     from PIL import Image  # type: ignore
     import torch  # type: ignore
+
+    backend = (settings.depth_model_backend or "auto").strip().lower()
+    if backend in ("auto", "da3_base", "da3_metric_large"):
+        da3_variant = "da3_metric_large" if backend == "da3_metric_large" else "da3_base"
+        da3_out = _try_predict_depth_maps_da3(images_dir, image_names, variant=da3_variant)
+        if da3_out:
+            return da3_out
 
     processor, model, device = _get_or_load_depth_model()
     loaded: list[tuple[str, object, int, int]] = []
