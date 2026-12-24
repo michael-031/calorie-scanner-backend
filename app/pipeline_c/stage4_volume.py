@@ -1620,7 +1620,29 @@ def strip_low_plate_floor_points(
     if h_p95 < 1.0:
         return food_pts, food_colors
 
-    low_h_thresh = min(0.45, max(0.28, 0.25 * h_p95))
+    low_h_thresh = min(0.55, max(0.32, 0.28 * h_p95))
+    rim_h_thresh = min(0.85, max(low_h_thresh, 0.40 * h_p95))
+
+    # Project onto plate plane to identify outer perimeter rim where glossy plate edges bleed upward
+    ref_v = (1.0, 0.0, 0.0) if abs(nx) < 0.9 else (0.0, 1.0, 0.0)
+    ux = ny * ref_v[2] - nz * ref_v[1]
+    uy = nz * ref_v[0] - nx * ref_v[2]
+    uz = nx * ref_v[1] - ny * ref_v[0]
+    u_norm = math.sqrt(ux * ux + uy * uy + uz * uz) or 1.0
+    ux, uy, uz = ux / u_norm, uy / u_norm, uz / u_norm
+    vx = ny * uz - nz * uy
+    vy = nz * ux - nx * uz
+    vz = nx * uy - ny * ux
+    us = [p[0] * ux + p[1] * uy + p[2] * uz for p in food_pts]
+    vs = [p[0] * vx + p[1] * vy + p[2] * vz for p in food_pts]
+    core_us = [u for u, h in zip(us, hs) if h >= 0.55 * h_p95]
+    core_vs = [v for v, h in zip(vs, hs) if h >= 0.55 * h_p95]
+    cu = sum(core_us) / len(core_us) if core_us else (sum(us) / n)
+    cv = sum(core_vs) / len(core_vs) if core_vs else (sum(vs) / n)
+    radii = [math.sqrt((u - cu) ** 2 + (v - cv) ** 2) for u, v in zip(us, vs)]
+    r_sorted = sorted(radii)
+    r_p90 = r_sorted[min(n - 1, int(0.90 * (n - 1)))]
+    rim_r_thresh = 0.72 * r_p90
 
     def _median_rgb(cols: list[tuple[int, int, int]]) -> tuple[float, float, float]:
         m = len(cols) // 2
@@ -1649,19 +1671,21 @@ def strip_low_plate_floor_points(
     plate_warmth = plate_rgb[0] - plate_rgb[2]
     color_sep = _rgb_dist(core_rgb, plate_rgb)
     warmth_sep = core_warmth - plate_warmth
-    if color_sep < 10.0 and warmth_sep < 5.0:
+    if color_sep < 10.0 and warmth_sep < 4.0:
         return food_pts, food_colors
 
     kept_pts: list[Point3D] = []
     kept_cols: list[tuple[int, int, int]] = []
-    for pt, col, h in zip(food_pts, food_colors, hs):
-        if h <= low_h_thresh:
+    for pt, col, h, r in zip(food_pts, food_colors, hs, radii):
+        in_low_floor = h <= low_h_thresh
+        in_outer_rim = (r >= rim_r_thresh) and (h <= rim_h_thresh)
+        if in_low_floor or in_outer_rim:
             cf = (float(col[0]), float(col[1]), float(col[2]))
             d_plate = _rgb_dist(cf, plate_rgb)
             d_core = _rgb_dist(cf, core_rgb)
             c_warmth = cf[0] - cf[2]
-            is_plate_color = color_sep >= 14.0 and d_plate + 4.0 < d_core
-            is_cooler_porcelain = warmth_sep >= 5.0 and (c_warmth <= core_warmth - 4.0)
+            is_plate_color = color_sep >= 14.0 and d_plate + 3.0 < d_core
+            is_cooler_porcelain = warmth_sep >= 4.0 and (c_warmth <= core_warmth - 3.5)
             if is_plate_color or is_cooler_porcelain:
                 continue
         kept_pts.append(pt)

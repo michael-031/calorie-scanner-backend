@@ -394,13 +394,73 @@ def _detect_ssim_backend() -> str:
         return "gaussian_11x11"
 
 
+def _prepare_food_masks_for_views(
+    images_dir: Path,
+    view_names: list[str],
+    view_sizes: dict[str, tuple[int, int]],
+    *,
+    food_box_2d: Optional[list[float]] = None,
+    plate_box_2d: Optional[list[float]] = None,
+    food_hints: Optional[list[str]] = None,
+    ref_image_name: Optional[str] = None,
+) -> dict[str, object]:
+    """Compute per-view binary food masks (excluding plate & table) for masked 3DGS training."""
+    if not view_names:
+        return {}
+    try:
+        import numpy as np
+        from PIL import Image
+        from app.pipeline_c.food_mask import try_grounded_sam2_multiview_masks, try_sam2_multiview_masks
+
+        ref_name = ref_image_name if (ref_image_name in view_names) else view_names[len(view_names) // 2]
+        raw_masks: dict[str, object] = {}
+        try:
+            gm_res = try_grounded_sam2_multiview_masks(
+                images_dir,
+                view_names,
+                ref_name,
+                food_box_2d=food_box_2d,
+                plate_box_2d=plate_box_2d,
+                food_hints=food_hints,
+            )
+            if isinstance(gm_res, tuple) and len(gm_res) >= 1 and isinstance(gm_res[0], dict):
+                raw_masks = gm_res[0]
+        except Exception:
+            raw_masks = {}
+
+        if not raw_masks and food_box_2d and len(food_box_2d) == 4:
+            try:
+                raw_masks = try_sam2_multiview_masks(images_dir, view_names, ref_name, food_box_2d) or {}
+            except Exception:
+                raw_masks = {}
+
+        out: dict[str, object] = {}
+        for name in view_names:
+            m = raw_masks.get(name)
+            if m is None:
+                continue
+            m_arr = np.asarray(m, dtype=np.float32)
+            if m_arr.ndim != 2 or float(m_arr.mean()) < 0.005:
+                continue
+            tw, th = view_sizes[name]
+            if m_arr.shape != (th, tw):
+                m_pil = Image.fromarray((m_arr > 0.5).astype(np.uint8) * 255, mode="L").resize((tw, th), Image.NEAREST)
+                m_arr = (np.asarray(m_pil, dtype=np.float32) > 127.5).astype(np.float32)
+            else:
+                m_arr = (m_arr > 0.5).astype(np.float32)
+            out[name] = m_arr
+        return out
+    except Exception:
+        return {}
+
+
 def run_gsplat_reconstruction(
     images_dir: Path,
     colmap_dir: Path,
     out_ply: Path,
     iterations: int = 1500,
     max_gaussians: int = 200_000,
-    opacity_export_threshold: float = 0.12,
+    opacity_export_threshold: float = 0.22,
     max_train_res: int = 640,
     early_stop_delta: float = 5e-5,
     *,
@@ -412,6 +472,10 @@ def run_gsplat_reconstruction(
     scale_reg_weight: Optional[float] = None,
     opacity_reg_weight: Optional[float] = None,
     device_override: Optional[str] = None,
+    food_box_2d: Optional[list[float]] = None,
+    plate_box_2d: Optional[list[float]] = None,
+    food_hints: Optional[list[str]] = None,
+    ref_image_name: Optional[str] = None,
 ) -> Path:
     """Train hybrid/accelerated 3DGS via `gsplat` (MCMC/AbsGS, SH, depth supervision, `.npz` export)."""
     import random
@@ -493,12 +557,37 @@ def run_gsplat_reconstruction(
             "depth": None,
             "depth_mask": None,
             "depth_valid_count": 0,
+            "food_mask": None,
+            "food_mask_3": None,
+            "food_mask_chw": None,
         })
         view_names.append(img_name)
         view_sizes[img_name] = (w, h)
 
     if len(views) < 2:
         raise RuntimeError(f"Need at least 2 calibrated views to train gsplat, found {len(views)}.")
+
+    # Food-only 2D masks (Grounded-SAM 2 / SAM 2) so table & glossy plate colors never bleed into food splats
+    food_masked = False
+    if food_box_2d is not None or food_hints is not None:
+        raw_food_masks = _prepare_food_masks_for_views(
+            images_dir,
+            view_names,
+            view_sizes,
+            food_box_2d=food_box_2d,
+            plate_box_2d=plate_box_2d,
+            food_hints=food_hints,
+            ref_image_name=ref_image_name,
+        )
+        for v in views:
+            m_np = raw_food_masks.get(v["name"])
+            if m_np is None:
+                continue
+            m_t = torch.from_numpy(np.asarray(m_np, dtype=np.float32)).to(device)
+            v["food_mask"] = m_t
+            v["food_mask_3"] = m_t.unsqueeze(-1)
+            v["food_mask_chw"] = m_t.unsqueeze(0).unsqueeze(0)
+            food_masked = True
 
     # Optional aligned depth maps for RGB+ED supervision (Tier 2)
     depth_supervised = False
@@ -520,6 +609,8 @@ def run_gsplat_reconstruction(
                 continue
             d_t = torch.from_numpy(np.asarray(d_np, dtype=np.float32)).to(device)
             d_mask = torch.isfinite(d_t) & (d_t > 0.05)
+            if v["food_mask"] is not None:
+                d_mask = d_mask & (v["food_mask"] > 0.5)
             valid_cnt = int(d_mask.sum().item())
             if valid_cnt > 16:
                 v["depth"] = d_t
@@ -708,16 +799,40 @@ def run_gsplat_reconstruction(
             )
 
         # Compute loss & SSIM (AMP safe on CUDA; pure float32 on CPU)
+        # When food_mask is available, mask out plate & table pixels so background colors cannot bleed into splats
         pred_rgb = renders[0, ..., :3].clamp(0.0, 1.0)
+        fm2 = view["food_mask"]
+        fm3 = view["food_mask_3"]
+        fm_chw = view["food_mask_chw"]
         if device.type == "cuda":
             with torch.amp.autocast("cuda", dtype=amp_dtype):
-                l1 = F.l1_loss(pred_rgb, view["gt"])
-                ssim = _ssim_loss(pred_rgb.permute(2, 0, 1).unsqueeze(0), view["gt_chw"])
+                if fm3 is not None:
+                    pred_m = pred_rgb * fm3
+                    gt_m = view["gt"] * fm3
+                    fg_denom = fm3.sum().clamp(min=1.0) * 3.0
+                    l1 = torch.abs(pred_m - gt_m).sum() / fg_denom
+                    ssim = _ssim_loss(pred_m.permute(2, 0, 1).unsqueeze(0), view["gt_chw"] * fm_chw)
+                else:
+                    l1 = F.l1_loss(pred_rgb, view["gt"])
+                    ssim = _ssim_loss(pred_rgb.permute(2, 0, 1).unsqueeze(0), view["gt_chw"])
                 loss = 0.8 * l1 + 0.2 * ssim
         else:
-            l1 = F.l1_loss(pred_rgb, view["gt"])
-            ssim = _ssim_loss(pred_rgb.permute(2, 0, 1).unsqueeze(0), view["gt_chw"])
+            if fm3 is not None:
+                pred_m = pred_rgb * fm3
+                gt_m = view["gt"] * fm3
+                fg_denom = fm3.sum().clamp(min=1.0) * 3.0
+                l1 = torch.abs(pred_m - gt_m).sum() / fg_denom
+                ssim = _ssim_loss(pred_m.permute(2, 0, 1).unsqueeze(0), view["gt_chw"] * fm_chw)
+            else:
+                l1 = F.l1_loss(pred_rgb, view["gt"])
+                ssim = _ssim_loss(pred_rgb.permute(2, 0, 1).unsqueeze(0), view["gt_chw"])
             loss = 0.8 * l1 + 0.2 * ssim
+
+        # Penalize Gaussian opacity outside the food silhouette to eliminate cloudy halos on the plate
+        if fm2 is not None and _alphas is not None:
+            alpha_2d = _alphas[0, ..., 0] if _alphas.ndim == 4 else _alphas[0]
+            bg_alpha_pen = (alpha_2d * (1.0 - fm2)).mean()
+            loss = loss + 0.15 * bg_alpha_pen
 
         # Tier 2: RGB+ED depth supervision (normalised by scene radius)
         inv_radius = 1.0 / max(scene_radius, 0.1)
@@ -802,13 +917,17 @@ def run_gsplat_reconstruction(
         final_loss = float(window_loss_sum.item()) / max(window_steps, 1)
 
     with torch.no_grad():
-        solid_mask = torch.sigmoid(params["opacities"]) >= opacity_export_threshold
+        opac_all = torch.sigmoid(params["opacities"])
+        scales_all = torch.exp(params["scales"].clamp(min_log_s, max_log_s))
+        solid_mask = (opac_all >= opacity_export_threshold) & (scales_all.max(dim=-1).values <= scene_radius * 0.028)
+        if int(solid_mask.sum().item()) < 100:
+            solid_mask = opac_all >= opacity_export_threshold
         if int(solid_mask.sum().item()) < 50:
             solid_mask = torch.ones_like(solid_mask, dtype=torch.bool)
         out_xyz = params["means"][solid_mask].detach().cpu().numpy()
-        out_scales = torch.exp(params["scales"][solid_mask].clamp(min_log_s, max_log_s)).detach().cpu().numpy()
+        out_scales = scales_all[solid_mask].detach().cpu().numpy()
         out_quats = F.normalize(params["quats"][solid_mask], dim=-1).detach().cpu().numpy()
-        out_opacities = torch.sigmoid(params["opacities"][solid_mask]).detach().cpu().numpy()
+        out_opacities = opac_all[solid_mask].detach().cpu().numpy()
         if eff_sh_degree > 0:
             out_rgb = sh0_to_rgb(params["sh0"][solid_mask, 0]).detach().cpu().numpy()
         else:
@@ -835,6 +954,7 @@ def run_gsplat_reconstruction(
         "strategy": eff_strategy,
         "sh_degree": eff_sh_degree,
         "depth_supervised": depth_supervised,
+        "food_masked": food_masked,
         "final_gaussians": int(len(out_xyz)),
         "final_loss": round(final_loss, 5),
         "scene_radius": round(scene_radius, 4),
