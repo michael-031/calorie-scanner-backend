@@ -545,11 +545,6 @@ async def run_3dgs_pipeline_job(
             ref_s3_name = extracted_s3[len(extracted_s3) // 2].name if extracted_s3 else None
             s3_food_box = gemini_pred.food_box_2d if gemini_pred is not None else None
             s3_plate_box = gemini_pred.plate_box_2d if gemini_pred is not None else None
-            s3_food_hints: list[str] = []
-            if gemini_pred is not None and gemini_pred.items:
-                s3_food_hints = [it.label for it in gemini_pred.items if getattr(it, "label", None)]
-            elif resolved_label:
-                s3_food_hints = [resolved_label]
             with trace_stage("train_gsplat", job_id=job_id, trace_id=tid, spans_out=spans):
                 if use_dry_run:
                     await asyncio.sleep(0.01)
@@ -617,10 +612,6 @@ async def run_3dgs_pipeline_job(
                                     max_gaussians=settings.max_gaussians,
                                     init_cloud_path=tsdf_seed_path,
                                     use_depth_supervision=True,
-                                    food_box_2d=s3_food_box,
-                                    plate_box_2d=s3_plate_box,
-                                    food_hints=s3_food_hints or None,
-                                    ref_image_name=ref_s3_name,
                                 )
                             # Use the dense TSDF surface cloud for Stage 4 volume & Digital Twin mesh
                             # so sparse MCMC Gaussian centers never under-count cm^3 or drop mesh faces
@@ -720,10 +711,6 @@ async def run_3dgs_pipeline_job(
                                 max_gaussians=settings.max_gaussians,
                                 init_cloud_path=init_cloud,
                                 use_depth_supervision=True,
-                                food_box_2d=s3_food_box,
-                                plate_box_2d=s3_plate_box,
-                                food_hints=s3_food_hints or None,
-                                ref_image_name=ref_s3_name,
                             )
                     else:
                         s3_args = [
