@@ -2121,32 +2121,6 @@ def estimate_volume_cm3(
                         a, b, c, d_val = -a, -b, -c, -d_val
                         signed_all = -signed_all
 
-        # If ArUco 3D plane normal is available and the fitted plate plane tilted >15°
-        # (e.g. pulled by a transparent glass tabletop), snap to the ArUco table normal.
-        aruco_n = scale_meta.get("aruco_plane_normal") if isinstance(scale_meta, dict) else None
-        if isinstance(aruco_n, (list, tuple)) and len(aruco_n) == 3:
-            try:
-                anx, any_, anz = [float(v) for v in aruco_n]
-                an_norm = math.sqrt(anx * anx + any_ * any_ + anz * anz)
-                if an_norm > 1e-6:
-                    anx, any_, anz = anx / an_norm, any_ / an_norm, anz / an_norm
-                    dot = a * anx + b * any_ + c * anz
-                    if dot < 0:
-                        anx, any_, anz = -anx, -any_, -anz
-                        dot = -dot
-                    if dot < math.cos(math.radians(15.0)):
-                        # Anchor scalar offset d_val to the lower 15th-percentile surface along ArUco normal
-                        proj = clean_pts[:, 0] * anx + clean_pts[:, 1] * any_ + clean_pts[:, 2] * anz
-                        d_new = -float(np.percentile(proj, 15))
-                        cam_check = _orient_plane_toward_cameras(anx, any_, anz, d_new, colmap_dir, cm_per_unit)
-                        if cam_check is not None:
-                            a, b, c, d_val = cam_check
-                        else:
-                            a, b, c, d_val = anx, any_, anz, d_new
-                        signed_all = clean_pts[:, 0] * a + clean_pts[:, 1] * b + clean_pts[:, 2] * c + d_val
-            except Exception:
-                pass
-
         # Lower threshold (0.18 cm) preserves thin flat foods (steak, eggs, pancakes)
         above_mask = signed_all > 0.18
         if int(np.sum(above_mask)) >= 10:
@@ -2209,6 +2183,15 @@ def estimate_volume_cm3(
         else:
             food_pts = [tuple(p) for p in all_pts.tolist()]
             food_colors = [(int(c[0]), int(c[1]), int(c[2])) for c in all_cols.tolist()]
+
+        # Ground-snapping invariant: plated food always rests ON the plate (h_base ≈ 0).
+        # If the fitted plane sits > 0.35 cm below the bottom of the food cluster,
+        # shift d_val so the food sits flush on h = 0 (eliminating floating pillars/stilts).
+        if len(food_pts) >= 20:
+            hs_food = sorted(a * p[0] + b * p[1] + c * p[2] + d_val for p in food_pts)
+            h_base = hs_food[max(0, int(0.03 * (len(hs_food) - 1)))]
+            if h_base > 0.35:
+                d_val -= h_base
 
         plane = (a, b, c, d_val)
         # Strip stray vertical edge spikes before rim trimming and meshing
