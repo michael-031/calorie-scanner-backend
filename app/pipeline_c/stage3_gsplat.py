@@ -412,6 +412,7 @@ def run_gsplat_reconstruction(
     scale_reg_weight: Optional[float] = None,
     opacity_reg_weight: Optional[float] = None,
     device_override: Optional[str] = None,
+    food_masks_by_image: Optional[dict[str, object]] = None,
 ) -> Path:
     """Train hybrid/accelerated 3DGS via `gsplat` (MCMC/AbsGS, SH, depth supervision, `.npz` export)."""
     import random
@@ -526,6 +527,27 @@ def run_gsplat_reconstruction(
                 v["depth_mask"] = d_mask
                 v["depth_valid_count"] = valid_cnt
                 depth_supervised = True
+
+    # Attach 5x food-focus pixel weight maps so 3DGS packs Gaussians densely onto the food
+    if food_masks_by_image:
+        import cv2  # type: ignore
+
+        for v in views:
+            fm = food_masks_by_image.get(v["name"])
+            if fm is None:
+                continue
+            try:
+                m_u8 = np.asarray(fm, dtype=np.uint8)
+                vh, vw = int(v["height"]), int(v["width"])
+                if m_u8.shape[:2] != (vh, vw):
+                    m_u8 = cv2.resize(m_u8, (vw, vh), interpolation=cv2.INTER_NEAREST)
+                m_bool = m_u8 > 0
+                if float(m_bool.mean()) >= 0.005:
+                    w_np = np.where(m_bool, 5.0, 1.0).astype(np.float32)
+                    w_np = w_np / float(w_np.mean())
+                    v["weight_map"] = torch.from_numpy(w_np).to(device)
+            except Exception:
+                pass
 
     scene_radius = compute_scene_radius(xyz_np)
     initial_count = int(len(xyz_np))
@@ -709,13 +731,20 @@ def run_gsplat_reconstruction(
 
         # Compute loss & SSIM (AMP safe on CUDA; pure float32 on CPU)
         pred_rgb = renders[0, ..., :3].clamp(0.0, 1.0)
+        w_map = view.get("weight_map")
         if device.type == "cuda":
             with torch.amp.autocast("cuda", dtype=amp_dtype):
-                l1 = F.l1_loss(pred_rgb, view["gt"])
+                if w_map is not None:
+                    l1 = (torch.abs(pred_rgb - view["gt"]).mean(dim=-1) * w_map).mean()
+                else:
+                    l1 = F.l1_loss(pred_rgb, view["gt"])
                 ssim = _ssim_loss(pred_rgb.permute(2, 0, 1).unsqueeze(0), view["gt_chw"])
                 loss = 0.8 * l1 + 0.2 * ssim
         else:
-            l1 = F.l1_loss(pred_rgb, view["gt"])
+            if w_map is not None:
+                l1 = (torch.abs(pred_rgb - view["gt"]).mean(dim=-1) * w_map).mean()
+            else:
+                l1 = F.l1_loss(pred_rgb, view["gt"])
             ssim = _ssim_loss(pred_rgb.permute(2, 0, 1).unsqueeze(0), view["gt_chw"])
             loss = 0.8 * l1 + 0.2 * ssim
 
@@ -724,7 +753,10 @@ def run_gsplat_reconstruction(
         if use_ed and renders.shape[-1] >= 4:
             pred_depth = renders[0, ..., 3]
             d_mask = view["depth_mask"]
-            depth_l1 = torch.abs(pred_depth[d_mask] - view["depth"][d_mask]).mean() * inv_radius
+            if w_map is not None:
+                depth_l1 = (torch.abs(pred_depth[d_mask] - view["depth"][d_mask]) * w_map[d_mask]).mean() * inv_radius
+            else:
+                depth_l1 = torch.abs(pred_depth[d_mask] - view["depth"][d_mask]).mean() * inv_radius
             loss = loss + eff_depth_weight * depth_l1
 
         # Tier 2: bounded anisotropy + max-scale + gentle min-scale regularization (stops razor spikes)

@@ -152,7 +152,27 @@ def estimate_scale_from_aruco_observations(
         raise RuntimeError("Triangulated ArUco marker edge length is near zero.")
 
     cm_per_unit = reference_cm / median_edge
-    return {
+    # Compute 3D plane normal from the 4 triangulated ArUco corners (flat on table plane)
+    u_vec = (
+        corners_3d[1][0] - corners_3d[0][0],
+        corners_3d[1][1] - corners_3d[0][1],
+        corners_3d[1][2] - corners_3d[0][2],
+    )
+    v_vec = (
+        corners_3d[3][0] - corners_3d[0][0],
+        corners_3d[3][1] - corners_3d[0][1],
+        corners_3d[3][2] - corners_3d[0][2],
+    )
+    nx = u_vec[1] * v_vec[2] - u_vec[2] * v_vec[1]
+    ny = u_vec[2] * v_vec[0] - u_vec[0] * v_vec[2]
+    nz = u_vec[0] * v_vec[1] - u_vec[1] * v_vec[0]
+    n_len = math.sqrt(nx * nx + ny * ny + nz * nz)
+    aruco_plane_normal = (
+        [round(nx / n_len, 6), round(ny / n_len, 6), round(nz / n_len, 6)]
+        if n_len > 1e-6
+        else None
+    )
+    res = {
         "method": "aruco_triangulation",
         "marker_id": marker_id,
         "views_used": len(valid_views),
@@ -161,6 +181,9 @@ def estimate_scale_from_aruco_observations(
         "cm_per_colmap_unit": round(cm_per_unit, 6),
         "edge_lengths_colmap": [round(e, 6) for e in edges],
     }
+    if aruco_plane_normal is not None:
+        res["aruco_plane_normal"] = aruco_plane_normal
+    return res
 
 
 def estimate_scale_from_plate_rim(
@@ -389,6 +412,16 @@ def detect_aruco_corners_in_folder(
                 corners_list, ids, _ = rel_detector.detectMarkers(enhanced)
             else:
                 corners_list, ids, _ = cv2.aruco.detectMarkers(enhanced, aruco_dict, parameters=rel_params)
+            # Pass 3: 1.5x upscaled adaptive-threshold recovery for small/glared markers near frame edges
+            if ids is None and hasattr(cv2, "resize"):
+                up = cv2.resize(enhanced, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+                if rel_detector is not None:
+                    c_up, ids_up, _ = rel_detector.detectMarkers(up)
+                else:
+                    c_up, ids_up, _ = cv2.aruco.detectMarkers(up, aruco_dict, parameters=rel_params)
+                if ids_up is not None:
+                    corners_list = [c / 1.5 for c in c_up]
+                    ids = ids_up
         if ids is None:
             continue
         for corners, mid in zip(corners_list, ids.flatten()):

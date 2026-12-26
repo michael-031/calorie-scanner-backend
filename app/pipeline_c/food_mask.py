@@ -281,13 +281,17 @@ def propagate_grounded_sam2_masks(
     ref_idx = valid_names.index(ref_name)
 
     det = detect_plate_and_food_boxes_gdino(ref_bgr, food_hints=food_hints)
-    food_boxes = list(det["food"])
     plate_boxes = list(det["plate"])
     utensil_boxes = list(det["utensil"])
 
+    # When Gemini provides a tight food_box_2d, trust it as the primary food prompt
+    # instead of unioning extra loose Grounding DINO boxes (which often grab pale plate rims).
     if food_box_2d and len(food_box_2d) == 4:
         ymin, xmin, ymax, xmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in food_box_2d]
-        food_boxes.insert(0, [xmin * w, ymin * h, xmax * w, ymax * h])
+        food_boxes = [[xmin * w, ymin * h, xmax * w, ymax * h]]
+    else:
+        food_boxes = list(det["food"])
+
     if plate_box_2d and len(plate_box_2d) == 4 and not plate_boxes:
         ymin, xmin, ymax, xmax = [max(0.0, min(1000.0, float(v))) / 1000.0 for v in plate_box_2d]
         plate_boxes.append([xmin * w, ymin * h, xmax * w, ymax * h])
@@ -311,18 +315,55 @@ def propagate_grounded_sam2_masks(
         obj_roles[next_id] = "utensil"
         next_id += 1
 
+    # Build positive center + negative outer-ring points for each food box to match
+    # FT-06 LoRA training and prevent white-on-white plate-rim bleed.
+    all_points: list[list[list[float]]] = []
+    all_labels: list[list[int]] = []
+    for oid, box in zip(obj_roles.keys(), all_boxes):
+        x0, y0, x1, y1 = box
+        cx = 0.5 * (x0 + x1)
+        cy = 0.5 * (y0 + y1)
+        bw = max(4.0, x1 - x0)
+        bh = max(4.0, y1 - y0)
+        if obj_roles[oid] == "food":
+            pad_x = max(8.0, 0.14 * bw)
+            pad_y = max(8.0, 0.14 * bh)
+            all_points.append([
+                [cx, cy],
+                [max(0.0, x0 - pad_x), cy],
+                [min(float(w - 1), x1 + pad_x), cy],
+                [cx, max(0.0, y0 - pad_y)],
+                [cx, min(float(h - 1), y1 + pad_y)],
+            ])
+            all_labels.append([1, 0, 0, 0, 0])
+        else:
+            all_points.append([[cx, cy]])
+            all_labels.append([1])
+
     processor, model, device = _get_or_load_sam2_video()
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     session = processor.initialize_inference_session(video=pil_frames, device=device)
-    processor.add_inputs_to_inference_session(
-        inference_session=session,
-        frame_idx=ref_idx,
-        obj_ids=list(obj_roles.keys()),
-        input_boxes=[all_boxes],
-    )
+    try:
+        processor.add_inputs_to_inference_session(
+            inference_session=session,
+            frame_idx=ref_idx,
+            obj_ids=list(obj_roles.keys()),
+            input_boxes=[all_boxes],
+            input_points=[all_points],
+            input_labels=[all_labels],
+        )
+    except Exception:
+        # Fallback to box-only prompt if a transformers version rejects mixed point counts
+        processor.add_inputs_to_inference_session(
+            inference_session=session,
+            frame_idx=ref_idx,
+            obj_ids=list(obj_roles.keys()),
+            input_boxes=[all_boxes],
+        )
 
     food_masks_by_image: dict[str, object] = {}
     plate_masks_by_image: dict[str, object] = {}
+    ref_food_area: list[float] = []
 
     def _collect_frame(f_idx: int, out) -> None:
         masks = processor.post_process_masks(
@@ -348,6 +389,15 @@ def propagate_grounded_sam2_masks(
             utensil_mask=u_union if np.any(u_union) else None,
         )
         name = valid_names[f_idx]
+        area = float(clean_food.mean())
+        if f_idx == ref_idx and area > 0.002:
+            ref_food_area.append(area)
+        # Mask-area jump guard: skip frames where white-on-white tracking drifted onto the plate rim
+        if ref_food_area and f_idx != ref_idx:
+            base_area = ref_food_area[0]
+            if area > base_area * 2.4 or area < base_area * 0.25:
+                plate_masks_by_image[name] = clean_plate
+                return
         food_masks_by_image[name] = clean_food
         plate_masks_by_image[name] = clean_plate
 

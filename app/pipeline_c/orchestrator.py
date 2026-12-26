@@ -585,9 +585,23 @@ async def run_3dgs_pipeline_job(
                 elif active_engine == "hybrid":
                     tsdf_kf = min(20, max(12, settings.sfm_max_frames))
                     if use_inprocess:
+                        from app.pipeline_c.food_mask import try_grounded_sam2_multiview_masks
                         from app.pipeline_c.tsdf_engine import run_tsdf_reconstruction
 
+                        s3_food_masks = None
+                        s3_plate_masks = None
                         async with _GPU_SEMAPHORE:
+                            gsam_s3 = await asyncio.to_thread(
+                                try_grounded_sam2_multiview_masks,
+                                frames_dir,
+                                colmap_dir,
+                                food_box_2d=s3_food_box,
+                                plate_box_2d=s3_plate_box,
+                                food_hints=[resolved_label] if resolved_label else None,
+                                ref_image_name=ref_s3_name,
+                            )
+                            if gsam_s3 is not None:
+                                s3_food_masks, s3_plate_masks, _ = gsam_s3
                             await asyncio.to_thread(
                                 run_tsdf_reconstruction,
                                 frames_dir,
@@ -598,6 +612,8 @@ async def run_3dgs_pipeline_job(
                                 food_box_2d=s3_food_box,
                                 plate_box_2d=s3_plate_box,
                                 ref_image_name=ref_s3_name,
+                                food_masks_by_image=s3_food_masks,
+                                plate_masks_by_image=s3_plate_masks,
                             )
                         if _has_gsplat_cuda():
                             from app.pipeline_c.stage3_gsplat import run_gsplat_reconstruction
@@ -612,6 +628,7 @@ async def run_3dgs_pipeline_job(
                                     max_gaussians=settings.max_gaussians,
                                     init_cloud_path=tsdf_seed_path,
                                     use_depth_supervision=True,
+                                    food_masks_by_image=s3_food_masks,
                                 )
                             # Use the dense TSDF surface cloud for Stage 4 volume & Digital Twin mesh
                             # so sparse MCMC Gaussian centers never under-count cm^3 or drop mesh faces

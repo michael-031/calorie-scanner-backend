@@ -222,6 +222,8 @@ def run_tsdf_reconstruction(
     food_box_2d: Optional[list[float]] = None,
     plate_box_2d: Optional[list[float]] = None,
     ref_image_name: Optional[str] = None,
+    food_masks_by_image: Optional[dict[str, object]] = None,
+    plate_masks_by_image: Optional[dict[str, object]] = None,
 ) -> Path:
     """Fuse Apache-2.0 metric depth maps across calibrated poses into a binary `.npz` cloud."""
     import numpy as np  # type: ignore
@@ -364,6 +366,30 @@ def run_tsdf_reconstruction(
             0.0,
         ).astype(np.float32)
         depth_clean = _filter_depth_edges(depth_aligned, rel_grad_thresh=0.04)
+
+        # Zero out background depth outside dilated (plate_mask | food_mask) so glass tables
+        # and background clutter below the table never inject depth spikes into the TSDF volume.
+        if food_masks_by_image or plate_masks_by_image:
+            fm = food_masks_by_image.get(name) if food_masks_by_image else None
+            pm = plate_masks_by_image.get(name) if plate_masks_by_image else None
+            if fm is not None or pm is not None:
+                try:
+                    import cv2  # type: ignore
+
+                    keep_mask = np.zeros((h, w), dtype=np.uint8)
+                    for m_obj in (fm, pm):
+                        if m_obj is None:
+                            continue
+                        m_u8 = np.asarray(m_obj, dtype=np.uint8)
+                        if m_u8.shape[:2] != (h, w):
+                            m_u8 = cv2.resize(m_u8, (w, h), interpolation=cv2.INTER_NEAREST)
+                        keep_mask |= (m_u8 > 0).astype(np.uint8)
+                    if float(keep_mask.mean()) >= 0.01:
+                        k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (33, 33))
+                        keep_dil = cv2.dilate(keep_mask, k_dil, iterations=1) > 0
+                        depth_clean = np.where(keep_dil, depth_clean, 0.0).astype(np.float32)
+                except Exception:
+                    pass
 
         rgb_np = np.ascontiguousarray(
             np.asarray(Image.open(images_dir / name).convert("RGB").resize((w, h)), dtype=np.uint8)
