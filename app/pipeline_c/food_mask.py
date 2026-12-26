@@ -89,6 +89,10 @@ def _get_or_load_sam2_video():
                 # Also support direct state_dict fine-tuned mask-decoder checkpoint
                 try:
                     sd = torch.load(lora_path, map_location=device, weights_only=True)
+                    sd = {
+                        k.replace("base_model.model.", "").replace(".base_layer.", "."): v
+                        for k, v in sd.items()
+                    }
                     model.load_state_dict(sd, strict=False)
                 except Exception:
                     pass
